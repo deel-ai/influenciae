@@ -58,11 +58,15 @@ docs = [
 ]
 dev = [
     "Influenciae[tests,docs]",
-    "tox>=4.0.0",
+    "tox>=4.42",
     "bump2version>=1.0.0",
     "mypy>=1.0.0",
     "mypy-extensions>=1.0.0",
 ]
+
+[dependency-groups]
+ci = ["tox>=4.42"]
+release = ["build", "twine"]
 
 [project.urls]
 Homepage = "https://github.com/deel-ai/influenciae"
@@ -159,3 +163,86 @@ module = [
     "influenciae.common.backend_tensorflow",
 ]
 disable_error_code = ["override"]
+
+[tool.tox]
+requires = ["tox>=4.42"]
+env_list = [
+    "py311-minimal", "py312-minimal", "py313-minimal",
+    "py311-tensorflow-min", "py311-tensorflow-max",
+    "py312-tensorflow-min", "py312-tensorflow-max",
+    "py313-tensorflow-min", "py313-tensorflow-max",
+    "py311-pytorch-min", "py311-pytorch-max",
+    "py312-pytorch-min", "py312-pytorch-max",
+    "py313-pytorch-min", "py313-pytorch-max",
+    "py311-all-max",
+    "py312-all-min", "py312-all-max",
+    "py313-all-min", "py313-all-max",
+    "lint", "typecheck",
+]
+
+[tool.tox.env_run_base]
+extras = [
+    "tests",
+    { replace = "if", condition = "factor.tensorflow", then = ["tensorflow"], extend = true },
+    { replace = "if", condition = "factor.pytorch", then = ["pytorch"], extend = true },
+    { replace = "if", condition = "factor.all", then = ["all"], extend = true },
+]
+constrain_package_deps = true
+deps = [
+    # NumPy compatibility pins for the oldest PyTorch versions.
+    { replace = "if", condition = "(factor.py311 or factor.py312) and factor.pytorch and factor.min", then = ["numpy==1.26.4"], extend = true },
+    { replace = "if", condition = "factor.py312 and factor.all and factor.min", then = ["numpy==1.26.4"], extend = true },
+
+    # TensorFlow compatibility bounds per Python version.
+    { replace = "if", condition = "factor.py311 and factor.tensorflow and factor.min", then = ["tensorflow==2.12.0"], extend = true },
+    # Keras 3.16's array conversion is incompatible with NumPy 1.x on TensorFlow 2.16.1.
+    { replace = "if", condition = "factor.py312 and (factor.tensorflow or factor.all) and factor.min", then = ["tensorflow==2.16.1", "keras==3.15.1"], extend = true },
+    { replace = "if", condition = "(factor.tensorflow or factor.all) and (factor.max or (factor.py313 and factor.min))", then = ["tensorflow==2.20.0"], extend = true },
+
+    # PyTorch compatibility bounds per Python version.
+    { replace = "if", condition = "factor.py311 and factor.pytorch and factor.min", then = ["torch==2.0.0"], extend = true },
+    { replace = "if", condition = "factor.py312 and (factor.pytorch or factor.all) and factor.min", then = ["torch==2.2.0"], extend = true },
+    { replace = "if", condition = "factor.py313 and (factor.pytorch or factor.all) and factor.min", then = ["torch==2.5.0"], extend = true },
+    { replace = "if", condition = "(factor.pytorch or factor.all) and factor.max", then = ["torch==2.10.0"], extend = true },
+]
+commands = [
+    { replace = "if", condition = "factor.minimal", then = [["pytest", "tests/", "--backend=minimal", "-v", { replace = "posargs", extend = true }]], extend = true },
+    { replace = "if", condition = "factor.tensorflow", then = [["pytest", "tests/", "--backend=tensorflow", "-v", { replace = "posargs", extend = true }]], extend = true },
+    { replace = "if", condition = "factor.pytorch", then = [["pytest", "tests/", "--backend=pytorch", "-v", { replace = "posargs", extend = true }]], extend = true },
+    { replace = "if", condition = "factor.all", then = [["pytest", "tests/", "--backend=all", "-v", { replace = "posargs", extend = true }]], extend = true },
+]
+pass_env = ["INFLUENCIAE_BACKEND", "CI", "GITHUB_ACTIONS"]
+
+[tool.tox.env_run_base.set_env]
+MPLBACKEND = "Agg"
+CUDA_VISIBLE_DEVICES = ""
+TF_CPP_MIN_LOG_LEVEL = "2"
+PYTHONDONTWRITEBYTECODE = "1"
+
+[tool.tox.env.lint]
+skip_install = true
+extras = []
+deps = ["pylint>=2.15.0", "numpy>=1.19.0"]
+commands = [["python", "-m", "pylint", "deel/influenciae"]]
+
+[tool.tox.env.typecheck]
+skip_install = true
+extras = []
+deps = ["mypy>=1.0.0", "mypy-extensions>=1.0.0", "numpy>=1.19.0"]
+commands = [["mypy", "deel/influenciae"]]
+
+[tool.tox.env.quick]
+description = "Quick test run with minimal backend (fastest)"
+commands = [["pytest", "--backend=minimal", "-x", "-q", { replace = "posargs", extend = true }]]
+
+[tool.tox.env.coverage]
+description = "Run tests with all backends and generate coverage report"
+extras = ["tests", "all"]
+commands = [
+    ["pytest", "--backend=all", "--cov=deel/influenciae", "--cov-report=html", "--cov-report=term-missing", { replace = "posargs", extend = true }],
+]
+
+[tool.tox.env.coverage.set_env]
+MPLBACKEND = "Agg"
+CUDA_VISIBLE_DEVICES = ""
+TF_CPP_MIN_LOG_LEVEL = "2"
