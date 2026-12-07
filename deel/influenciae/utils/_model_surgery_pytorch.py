@@ -166,9 +166,8 @@ def compute_lje_second_term_pytorch(
     batch_size = int(backend.get_batch_size(torch_scaled_jacobian))
     second_term_batches = []
     for idx in range(batch_size):
-        # PyTorch linear weights are stored as (out, in), so transpose to match the
-        # flattened parameter layout expected by the IHVP calculator.
-        grad_flat = torch_scaled_jacobian[idx].permute(1, 0).reshape(1, -1)
+        # Preserve the native (out, in) parameter order used by the IHVP calculator.
+        grad_flat = torch_scaled_jacobian[idx].reshape(1, -1)
         ihvp_result = ihvp_calculator._compute_ihvp_single_batch(  # pylint: disable=protected-access
             (grad_flat,),
             use_gradient=False,
