@@ -137,20 +137,20 @@ def perturb_head_single_sgd_step_pytorch(
     optimizer = torch.optim.SGD(torch_perturbed_head.parameters(), lr=learning_rate)
     optimizer.zero_grad()
 
-    dtype = next(torch_perturbed_head.parameters()).dtype
-    total_loss = torch.tensor(0.0, device=reference_parameter.device, dtype=dtype)
     total_samples = 0
 
     for feature_batch, target_batch in feature_dataset:
-        feature_batch = _move_to_reference_device(feature_batch, reference_parameter)
+        feature_batch = cast(torch.Tensor, _move_to_reference_device(feature_batch, reference_parameter)).detach()
         target_batch = _move_to_reference_device(target_batch, reference_parameter)
         logits = backend.forward(torch_perturbed_head, feature_batch)
         normalized_targets = backend.normalize_binary_targets(target_batch, logits)
         per_sample_loss = backend.ensure_per_sample_loss(loss_function(logits, normalized_targets))
-        total_loss = total_loss - cast(torch.Tensor, per_sample_loss).sum()
+        (-cast(torch.Tensor, per_sample_loss).sum()).backward()
         total_samples += int(backend.get_batch_size(feature_batch))
 
-    (total_loss / float(total_samples)).backward()
+    for parameter in torch_perturbed_head.parameters():
+        if parameter.grad is not None:
+            parameter.grad.div_(float(total_samples))
     optimizer.step()
     torch_perturbed_head.eval()
     return torch_perturbed_head
