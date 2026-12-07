@@ -61,6 +61,8 @@ class _BaseBoundaryCalculatorMixin:
             dtype=self.backend.int32_dtype()
         )
 
+        if hasattr(indexes_all, "to"):
+            indexes_all = indexes_all.to(y_pred_class.device)
         mask = indexes_all != indexes_class
         return self.backend.reshape(
             self.backend.boolean_mask(indexes_all, mask),
