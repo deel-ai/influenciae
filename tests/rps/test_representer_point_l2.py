@@ -296,7 +296,7 @@ def test_inheritance():
                      activation='relu', dtype=tf.float64))
     model.add(Flatten(dtype=tf.float64))
 
-    model.add(Dense(1, kernel_initializer=tf.ones_initializer, use_bias=False, dtype=tf.float64))
+    model.add(Dense(1, kernel_initializer="ones", use_bias=False, dtype=tf.float64))
 
     model.compile(
         optimizer=tf.keras.optimizers.Adam(1e-2),
