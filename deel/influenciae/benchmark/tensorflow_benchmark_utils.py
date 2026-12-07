@@ -61,7 +61,7 @@ class ModelsSaver(tf.keras.callbacks.Callback):
             self.learning_rates.append(float(np.asarray(epoch_lr)))
 
             if self.saving_path is not None:
-                tf.data.experimental.save(f"{self.saving_path}/model_ep_{epoch:.6d}")
+                epoch_model.save(f"{self.saving_path}/model_ep_{epoch:06d}.keras")
                 np.save(f"{self.saving_path}/learning_rates", np.array(self.learning_rates), allow_pickle=True)
                 with open(f"{self.saving_path}/logs.json", "w", encoding='utf8') as file:
                     json.dump(logs, file)
