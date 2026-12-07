@@ -20,7 +20,7 @@ import importlib
 import sys
 from typing import TYPE_CHECKING
 
-__version__ = '0.3.0'
+__version__ = '1.0.0'
 
 # Lazy module loading to avoid ImportError when backends are not installed
 # Submodules are only loaded when actually accessed

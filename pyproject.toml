@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Influenciae"
-version = "0.3.0"
+version = "1.0.0"
 description = "A Framework-Agnostic Toolbox for Influence Functions"
 readme = "README.md"
 license = {text = "MIT"}
