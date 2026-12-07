@@ -36,14 +36,17 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install tox
+          python -m pip install --group ci
 
       - name: Run minimal tests
-        run: tox -e py$(echo ${{ matrix.python-version }} | tr -d .)-minimal
+        run: tox -e "py${PYTHON_VERSION/./}-minimal"
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
 
   # ============================================================================
   # Single-backend tests - full min/max compatibility on every PR
@@ -55,70 +58,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # TensorFlow bounds per supported Python version
-          - python-version: "3.11"
-            backend: tensorflow
-            profile: min
-            framework-version: "2.12.0"
-            tox-env: py311-tensorflow-min
-          - python-version: "3.11"
-            backend: tensorflow
-            profile: max
-            framework-version: "2.20.0"
-            tox-env: py311-tensorflow-max
-          - python-version: "3.12"
-            backend: tensorflow
-            profile: min
-            framework-version: "2.16.1"
-            tox-env: py312-tensorflow-min
-          - python-version: "3.12"
-            backend: tensorflow
-            profile: max
-            framework-version: "2.20.0"
-            tox-env: py312-tensorflow-max
-          - python-version: "3.13"
-            backend: tensorflow
-            profile: min
-            framework-version: "2.20.0"
-            tox-env: py313-tensorflow-min
-          - python-version: "3.13"
-            backend: tensorflow
-            profile: max
-            framework-version: "2.20.0"
-            tox-env: py313-tensorflow-max
-
-          # PyTorch bounds per supported Python version
-          - python-version: "3.11"
-            backend: pytorch
-            profile: min
-            framework-version: "2.0.0"
-            tox-env: py311-pytorch-min
-          - python-version: "3.11"
-            backend: pytorch
-            profile: max
-            framework-version: "2.10.0"
-            tox-env: py311-pytorch-max
-          - python-version: "3.12"
-            backend: pytorch
-            profile: min
-            framework-version: "2.2.0"
-            tox-env: py312-pytorch-min
-          - python-version: "3.12"
-            backend: pytorch
-            profile: max
-            framework-version: "2.10.0"
-            tox-env: py312-pytorch-max
-          - python-version: "3.13"
-            backend: pytorch
-            profile: min
-            framework-version: "2.5.0"
-            tox-env: py313-pytorch-min
-          - python-version: "3.13"
-            backend: pytorch
-            profile: max
-            framework-version: "2.10.0"
-            tox-env: py313-pytorch-max
+        python-version: ["3.11", "3.12", "3.13"]
+        backend: [tensorflow, pytorch]
+        profile: [min, max]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -130,15 +72,19 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install tox
+          python -m pip install --group ci
 
-      - name: Run ${{ matrix.backend }} tests (${{ matrix.framework-version }})
-        run: tox -e ${{ matrix.tox-env }} -- -x --maxfail=1 -ra --durations=25
+      - name: Run ${{ matrix.backend }} tests
+        run: tox -e "py${PYTHON_VERSION/./}-${BACKEND}-${PROFILE}" -- -x --maxfail=1 -ra --durations=25
         env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          BACKEND: ${{ matrix.backend }}
+          PROFILE: ${{ matrix.profile }}
           CUDA_VISIBLE_DEVICES: ""
 
   # ============================================================================
@@ -151,32 +97,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        python-version: ["3.11", "3.12", "3.13"]
+        profile: [min, max]
+        exclude:
           - python-version: "3.11"
-            profile: max
-            tensorflow-version: "2.20.0"
-            pytorch-version: "2.10.0"
-            tox-env: py311-all-max
-          - python-version: "3.12"
             profile: min
-            tensorflow-version: "2.16.1"
-            pytorch-version: "2.2.0"
-            tox-env: py312-all-min
-          - python-version: "3.12"
-            profile: max
-            tensorflow-version: "2.20.0"
-            pytorch-version: "2.10.0"
-            tox-env: py312-all-max
-          - python-version: "3.13"
-            profile: min
-            tensorflow-version: "2.20.0"
-            pytorch-version: "2.5.0"
-            tox-env: py313-all-min
-          - python-version: "3.13"
-            profile: max
-            tensorflow-version: "2.20.0"
-            pytorch-version: "2.10.0"
-            tox-env: py313-all-max
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -188,15 +113,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install tox
+          python -m pip install --group ci
 
-      - name: Run dual-backend tests (TF ${{ matrix.tensorflow-version }}, Torch ${{ matrix.pytorch-version }})
-        run: tox -e ${{ matrix.tox-env }} -- -x --maxfail=1 -ra --durations=25
+      - name: Run dual-backend tests
+        run: tox -e "py${PYTHON_VERSION/./}-all-${PROFILE}" -- -x --maxfail=1 -ra --durations=25
         env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          PROFILE: ${{ matrix.profile }}
           CUDA_VISIBLE_DEVICES: ""
 
   # ============================================================================
