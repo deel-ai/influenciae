@@ -59,7 +59,7 @@ docs = [
 dev = [
     "Influenciae[tests,docs]",
     "tox>=4.42",
-    "bump2version>=1.0.0",
+    "bump-my-version>=1.3.0",
     "mypy>=1.0.0",
     "mypy-extensions>=1.0.0",
 ]
@@ -246,3 +246,13 @@ commands = [
 MPLBACKEND = "Agg"
 CUDA_VISIBLE_DEVICES = ""
 TF_CPP_MIN_LOG_LEVEL = "2"
+
+[tool.bumpversion]
+current_version = "1.0.0"
+commit = true
+tag = false
+
+[[tool.bumpversion.files]]
+filename = "deel/influenciae/__init__.py"
+search = "__version__ = '{current_version}'"
+replace = "__version__ = '{new_version}'"
