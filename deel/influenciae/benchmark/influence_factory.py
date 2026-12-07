@@ -43,7 +43,7 @@ def _resolve_default_loss_function(model: Any) -> Callable:
     def pytorch_cross_entropy_no_reduction(predictions, targets):
         """PyTorch cross-entropy compatible with class indices or one-hot labels."""
         if hasattr(targets, 'ndim') and hasattr(predictions, 'ndim'):
-            if targets.ndim == predictions.ndim and predictions.ndim >= 2:
+            if targets.ndim == predictions.ndim >= 2:
                 targets = targets.argmax(dim=-1)
         return f.cross_entropy(predictions, targets, reduction='none')
 
