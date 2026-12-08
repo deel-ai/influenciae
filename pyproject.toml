@@ -49,7 +49,6 @@ all = [
 tests = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
-    "pylint>=2.15.0",
 ]
 docs = [
     "mkdocs>=1.4.0",
@@ -60,6 +59,7 @@ dev = [
     "Influenciae[tests,docs]",
     "tox>=4.42",
     "bump-my-version>=1.3.0",
+    "pylint>=2.15.0",
     "mypy>=1.0.0",
     "mypy-extensions>=1.0.0",
 ]
@@ -241,11 +241,6 @@ extras = ["tests", "all"]
 commands = [
     ["pytest", "--backend=all", "--cov=deel/influenciae", "--cov-report=html", "--cov-report=term-missing", { replace = "posargs", extend = true }],
 ]
-
-[tool.tox.env.coverage.set_env]
-MPLBACKEND = "Agg"
-CUDA_VISIBLE_DEVICES = ""
-TF_CPP_MIN_LOG_LEVEL = "2"
 
 [tool.bumpversion]
 current_version = "1.0.0"
