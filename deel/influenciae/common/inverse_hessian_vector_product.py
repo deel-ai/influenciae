@@ -845,8 +845,8 @@ class LissaIHVP(IterativeIHVP):
             hvp_steps_per_iter=hvp_steps_per_iter,
             hvp_batch_size=hvp_batch_size,
         )
-        self.damping = float(damping)
-        self.scale = float(scale)
+        self.damping = self.backend.convert_to_tensor(damping, dtype=self.backend.float32_dtype())
+        self.scale = self.backend.convert_to_tensor(scale, dtype=self.backend.float32_dtype())
 
     def lissa(self, operator: Callable, v: Tensor, maxiter: int) -> Tensor:
         """
@@ -870,7 +870,10 @@ class LissaIHVP(IterativeIHVP):
             A tensor containing inv(A)v
         """
         ihvp = v
-        one_minus_damping = 1.0 - self.damping
+        one_minus_damping = self.backend.cast(
+            self.backend.constant(1.0) - self.damping,
+            self.backend.float32_dtype()
+        )
 
         for _ in range(maxiter):
             ihvp = v + one_minus_damping * ihvp - operator(ihvp) / self.scale
