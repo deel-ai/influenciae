@@ -8,7 +8,7 @@ Utilities shared by factor and score partitioning code.
 import os
 import shutil
 import tempfile
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, cast
 
 import numpy as np
 
@@ -112,7 +112,7 @@ def write_tensor_partition_to_disk(
             payload[f"{tensor_name}_{layer_idx}"] = tensor_array
 
     partition_path = os.path.join(partition_dir, f"partition_{partition_idx:06d}.npz")
-    np.savez(partition_path, **payload)
+    np.savez(partition_path, **cast(Dict[str, Any], payload))
     return partition_path
 
 

@@ -229,8 +229,9 @@ class TensorFlowBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         """Compute the Jacobian of the loss with respect to weights."""
         watched_weights = self.normalize_weights_to_watch(weights)
         batch_size = tf.shape(targets)[0]
+        eager_mode = tf.executing_eagerly()
 
-        with tf.GradientTape(watch_accessed_variables=False) as tape:
+        with tf.GradientTape(persistent=eager_mode, watch_accessed_variables=False) as tape:
             tape.watch(watched_weights)
             predictions = model(inputs)
             if sample_weight is not None:
@@ -239,7 +240,15 @@ class TensorFlowBackend(BaseBackend):  # pylint: disable=too-many-public-methods
                 loss = loss_function(targets, predictions)
             loss = self.ensure_per_sample_loss(loss)
 
-        jacobian = tape.jacobian(loss, watched_weights)
+        try:
+            jacobian = tape.jacobian(
+                loss,
+                watched_weights,
+                experimental_use_pfor=not eager_mode,
+            )
+        finally:
+            if eager_mode:
+                del tape
         self._raise_if_disconnected('compute_jacobian', jacobian, watched_weights)
 
         # Flatten and concatenate
@@ -1235,6 +1244,7 @@ class TensorFlowBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         after the original forward pass.  Returns a handle object whose
         ``remove()`` restores the original ``call``.
         """
+        had_instance_call = "call" in getattr(layer, "__dict__", {})
         original_call = layer.call
 
         def hooked_call(*args, **kwargs):
@@ -1250,7 +1260,10 @@ class TensorFlowBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         class _Handle:
             """Minimal handle that restores the original ``call``."""
             def remove(self):
-                layer.call = original_call
+                if had_instance_call:
+                    layer.call = original_call
+                elif "call" in getattr(layer, "__dict__", {}):
+                    delattr(layer, "call")
 
         return _Handle()
 

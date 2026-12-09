@@ -1517,7 +1517,11 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
 
     def svd_lowrank(self, matrix: torch.Tensor, rank: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Compute a low-rank truncated SVD via ``torch.svd_lowrank``.
+        Compute a low-rank truncated SVD.
+
+        Uses exact deterministic ``torch.linalg.svd`` when *rank* saturates the
+        matrix rank (``rank >= min(m, n)``) and ``torch.svd_lowrank`` otherwise,
+        always outside autograd.
 
         Parameters
         ----------
@@ -1535,9 +1539,15 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         Vh
             Right singular vectors (transposed), shape ``(rank, n)``.
         """
-        u, s, v = torch.svd_lowrank(matrix, q=rank)
-        # torch.svd_lowrank returns V (not Vh); transpose to get Vh
-        return u, s, v.t()
+        with torch.no_grad():
+            mat = matrix.detach()
+            min_dim = min(int(mat.shape[0]), int(mat.shape[1]))
+            if rank >= min_dim:
+                u_full, s_full, vh_full = torch.linalg.svd(mat, full_matrices=False)
+                return u_full[:, :rank], s_full[:rank], vh_full[:rank, :]
+            u, s, v = torch.svd_lowrank(mat, q=rank)
+            # torch.svd_lowrank returns V (not Vh); transpose to get Vh
+            return u, s, v.t()
 
     def einsum(self, equation: str, *operands: torch.Tensor) -> torch.Tensor:
         """Evaluate an Einstein summation using ``torch.einsum``."""
