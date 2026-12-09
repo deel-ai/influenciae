@@ -10,11 +10,21 @@ functions.
 from abc import ABC, abstractmethod
 from enum import Enum
 from argparse import ArgumentError
-from typing import Any, Callable, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 from .backend import BaseBackend
 from .model_wrappers import BaseInfluenceModel, InfluenceModel
-from .kfac_factors import LayerParameterMap, KroneckerFactors, EKFACFactors
+from .kfac_factors import (
+    EKFACFactors,
+    KroneckerFactors,
+    LayerInfo,
+    LayerParameterMap,
+    _no_grad_context,
+    assemble_flat_gradients,
+    pack_layer_gradient,
+    symmetrize_and_eigh,
+    unpack_layer_gradient,
+)
 
 from ..types import DatasetLike, Model, Tensor, WeightVariable
 from ..utils.conjugate_gradients import conjugate_gradients_solve
@@ -882,18 +892,176 @@ class LissaIHVP(IterativeIHVP):
         return ihvp_result
 
 
-class KfacIHVP(InverseHessianVectorProduct):
+def _safe_inverse_eigenvalues(
+    lam_damped: Any,
+    backend: BaseBackend,
+    layer_idx: int,
+    singular_block_policy: str = "zero",
+) -> Any:
+    """Invert non-negative damped eigenvalues with explicit singular-block handling."""
+    zeros = backend.zeros_like(lam_damped)
+    positive_mask = lam_damped > zeros
+    if singular_block_policy == "raise":
+        has_singular = bool(backend.to_numpy(backend.reduce_any(lam_damped <= zeros)))
+        if has_singular:
+            raise ValueError(
+                f"Singular curvature block encountered for layer {layer_idx}: "
+                "one or more damped eigenvalues are <= 0. Use positive scalar damping "
+                "or singular_block_policy='zero'."
+            )
+    dtype = backend.get_dtype(lam_damped)
+    mask_f = backend.cast(positive_mask, dtype)
+    ones = backend.ones_like(lam_damped)
+    safe_denom = mask_f * lam_damped + (ones - mask_f)
+    return mask_f / safe_denom
+
+
+class _KroneckerIHVPBase(InverseHessianVectorProduct):
+    """Shared per-layer preconditioning and flat assembly for K-FAC and EK-FAC."""
+
+    layer_map: LayerParameterMap
+    Q_A: Dict[int, Any]
+    Q_G: Dict[int, Any]
+    _inv_eigs_by_layer: Dict[int, Any]
+    _inv_eigs_tf_by_layer: Dict[int, Any]
+
+    def _build_inv_eig_views(self, layer_idx: int, inv_eigs: Any, n_out: int, n_in_eff: int) -> None:
+        """Cache framework-native 2-D inverse eigenvalue views for fast layer solves."""
+        self._inv_eigs_by_layer[layer_idx] = self.backend.reshape(inv_eigs, (n_out, n_in_eff))
+        self._inv_eigs_tf_by_layer[layer_idx] = self.backend.transpose(self._inv_eigs_by_layer[layer_idx])
+
+    @property
+    def supports_query_preconditioning(self) -> bool:
+        """K-FAC / EK-FAC support query-side preconditioning."""
+        return True
+
+    def _precondition_layer_matrix(self, info: LayerInfo, v_mat: Any) -> Any:
+        """Apply the layer's inverse curvature block directly to a packed layer matrix."""
+        backend = self.backend
+        idx = info.layer_idx
+        with _no_grad_context(backend):
+            q_a = self.Q_A[idx]
+            q_g = self.Q_G[idx]
+            target_dtype = backend.get_dtype(v_mat)
+            if backend.get_dtype(q_a) != target_dtype:
+                q_a = backend.cast(q_a, target_dtype)
+            if backend.get_dtype(q_g) != target_dtype:
+                q_g = backend.cast(q_g, target_dtype)
+
+            q_g_t = backend.transpose(q_g)
+            q_a_t = backend.transpose(q_a)
+
+            if backend.framework.value == "tensorflow":
+                inv_mat = self._inv_eigs_tf_by_layer[idx]
+                if backend.get_dtype(inv_mat) != target_dtype:
+                    inv_mat = backend.cast(inv_mat, target_dtype)
+                v_rotated = backend.matmul(backend.matmul(q_a_t, v_mat), q_g)
+                v_scaled = v_rotated * backend.expand_dims(inv_mat, axis=0)
+                return backend.matmul(backend.matmul(q_a, v_scaled), q_g_t)
+
+            inv_mat = self._inv_eigs_by_layer[idx]
+            if backend.get_dtype(inv_mat) != target_dtype:
+                inv_mat = backend.cast(inv_mat, target_dtype)
+            v_rotated = backend.matmul(backend.matmul(q_g_t, v_mat), q_a)
+            v_scaled = v_rotated * backend.expand_dims(inv_mat, axis=0)
+            return backend.matmul(backend.matmul(q_g, v_scaled), q_a_t)
+
+    def precondition_module_gradients(self, module_gradients: Dict[int, Any]) -> Dict[int, Any]:
+        """Apply per-layer IHVP directly to already-packed per-module tensors."""
+        info_by_idx = {info.layer_idx: info for info in self.layer_map.layers_info}
+        preconditioned: Dict[int, Any] = {}
+        for idx, v_mat in module_gradients.items():
+            if idx not in self._inv_eigs_by_layer or idx not in info_by_idx:
+                continue
+            preconditioned[idx] = self._precondition_layer_matrix(info_by_idx[idx], v_mat)
+        return preconditioned
+
+    def precondition_gradient_per_module(self, gradient: Any) -> Dict[int, Any]:
+        """Apply the IHVP directly per layer without assembling an intermediate flat tensor.
+
+        Parameters
+        ----------
+        gradient
+            Flat gradient tensor of shape ``(batch, nb_params)``.
+
+        Returns
+        -------
+        per_module
+            Dict mapping layer index to preconditioned augmented layer tensors
+            of shape ``(batch, n_in_eff, n_out)`` (TF) or
+            ``(batch, n_out, n_in_eff)`` (PyTorch).
+        """
+        grads = self.backend.reshape(gradient, (-1, self.model.nb_params))
+        per_module: Dict[int, Any] = {}
+        for info in self.layer_map.layers_info:
+            idx = info.layer_idx
+            if idx not in self._inv_eigs_by_layer:
+                continue
+            v_mat = pack_layer_gradient(grads, info, self.backend)
+            per_module[idx] = self._precondition_layer_matrix(info, v_mat)
+        return per_module
+
+    def reshape_gradient_per_module(self, gradient: Any) -> Dict[int, Any]:
+        """Pack flat gradients into augmented per-layer module tensors."""
+        grads = self.backend.reshape(gradient, (-1, self.model.nb_params))
+        per_module: Dict[int, Any] = {}
+        for info in self.layer_map.layers_info:
+            idx = info.layer_idx
+            if idx not in self._inv_eigs_by_layer:
+                continue
+            per_module[idx] = pack_layer_gradient(grads, info, self.backend)
+        return per_module
+
+    def _compute_ihvp_single_batch(self, group_batch: Tuple[Any, ...], use_gradient: bool = True) -> Any:
+        """Compute IHVP for a single batch via direct per-layer solves and single flat assembly."""
+        if use_gradient:
+            grads = self.backend.reshape(
+                self.model.batch_jacobian_tensor(group_batch),
+                (-1, self.model.nb_params),
+            )
+        else:
+            grads = self.backend.reshape(group_batch[0], (-1, self.model.nb_params))
+
+        batch_size = self.backend.get_batch_size(grads)
+        spans: List[Tuple[int, int, Any]] = []
+
+        for info in self.layer_map.layers_info:
+            idx = info.layer_idx
+            if idx not in self._inv_eigs_by_layer:
+                continue
+            v_mat = pack_layer_gradient(grads, info, self.backend)
+            ihvp_layer = self._precondition_layer_matrix(info, v_mat)
+            spans.extend(unpack_layer_gradient(ihvp_layer, info, self.backend))
+
+        result = assemble_flat_gradients(
+            spans=spans,
+            batch_size=batch_size,
+            nb_params=self.model.nb_params,
+            reference_tensor=grads,
+            backend=self.backend,
+        )
+        return self.backend.transpose(result)  # (nb_params, batch_size)
+
+    def _compute_hvp_single_batch(self, group_batch: Tuple[Any, ...], use_gradient: bool = True) -> Any:
+        """HVP is not directly supported for Kronecker-factored approximations."""
+        raise NotImplementedError(
+            f"{type(self).__name__} provides an approximate IHVP, not a direct HVP. "
+            "Use compute_ihvp() instead."
+        )
+
+
+class KfacIHVP(_KroneckerIHVPBase):
     """
     Inverse-Hessian-Vector Product approximation using Kronecker-Factored
     Approximate Curvature (K-FAC).
 
     K-FAC approximates the Fisher information matrix block-diagonally per layer,
     factoring each block as a Kronecker product of the input activation covariance
-    ``A_l`` and the output gradient covariance ``G_l``.
+    ``A_l`` and the preactivation gradient covariance ``G_l`` (with K-FAC-expand
+    location-count scaling).
 
-    For numerical stability and accurate damping, this implementation applies
-    damping in the joint Kronecker eigenspace, i.e. it computes
-    ``1 / (kron(Lambda_G, Lambda_A) + damping)`` after eigendecomposing ``A`` and ``G``.
+    Damping is applied in the joint Kronecker eigenspace:
+    ``1 / (kron(Lambda_G, Lambda_A) + damping)``.
 
     Notes
     -----
@@ -908,7 +1076,8 @@ class KfacIHVP(InverseHessianVectorProduct):
     train_dataset
         A batched dataset for estimating the Kronecker factors.
     damping
-        Tikhonov damping added to the Kronecker eigenvalues before inversion.
+        Non-negative scalar Tikhonov damping added to the Kronecker eigenvalues
+        before inversion (default ``1e-4``).
     target_layers
         Optional list of layer indices to restrict K-FAC to.  ``None`` means
         all supported layers.
@@ -919,7 +1088,7 @@ class KfacIHVP(InverseHessianVectorProduct):
         Optional number of supported layers to process per pass while computing
         factors. ``None`` means all supported layers at once.
     offload_activations_to_cpu
-        If ``True``, hook-captured activations/gradients are offloaded to CPU
+        If ``True``, captured activations/gradients are offloaded to CPU
         between capture and factor accumulation.
     data_partition_size
         Optional number of batches per data partition during factor estimation.
@@ -940,6 +1109,9 @@ class KfacIHVP(InverseHessianVectorProduct):
     overwrite_factors
         If ``True``, ignore any existing checkpoint at ``factors_path`` and
         recompute factors before saving.
+    singular_block_policy
+        How to handle zero/non-positive damped eigenvalues: ``"zero"`` (default,
+        pseudoinverse-like zeroing) or ``"raise"``.
     """
 
     def __init__(
@@ -958,14 +1130,20 @@ class KfacIHVP(InverseHessianVectorProduct):
         layer_collection: str = "top_level",
         factors_path: Optional[str] = None,
         overwrite_factors: bool = False,
+        singular_block_policy: str = "zero",
     ):
+        if damping < 0:
+            raise ValueError("damping must be non-negative.")
+        if singular_block_policy not in ("zero", "raise"):
+            raise ValueError("singular_block_policy must be either 'zero' or 'raise'.")
+
         super().__init__(model, train_dataset)
-        self.damping = damping
+        self.damping = float(damping)
         self.fisher_type = fisher_type
         self.factors_path = factors_path
         self.overwrite_factors = overwrite_factors
+        self.singular_block_policy = singular_block_policy
 
-        # Build layer map and compute factors
         self.layer_map = LayerParameterMap(
             model,
             self.backend,
@@ -1012,213 +1190,40 @@ class KfacIHVP(InverseHessianVectorProduct):
             if checkpoint_path is not None:
                 self.factors.save_to_dir(checkpoint_path)
 
-        # Pre-compute eigenspaces and inverse damped Kronecker eigenvalues.
+        # Pre-compute eigenspaces and inverse damped Kronecker eigenvalues outside autograd.
         self.Q_A = {}
         self.Q_G = {}
-        self.kron_inv_eigs = {}
-        for info in self.layer_map.layers_info:
-            idx = info.layer_idx
-            if idx not in self.factors.A:
-                continue
+        self.kron_inv_eigs: Dict[int, Any] = {}
+        self._inv_eigs_by_layer = {}
+        self._inv_eigs_tf_by_layer = {}
+        with _no_grad_context(self.backend):
+            for info in self.layer_map.layers_info:
+                idx = info.layer_idx
+                if idx not in self.factors.A:
+                    continue
 
-            a_factor = self._symmetrize_factor(self.factors.A[idx])
-            g_factor = self._symmetrize_factor(self.factors.G[idx])
+                lam_a, q_a = symmetrize_and_eigh(self.factors.A[idx], self.backend)
+                lam_g, q_g = symmetrize_and_eigh(self.factors.G[idx], self.backend)
 
-            a_dtype = self.backend.get_dtype(a_factor)
-            g_dtype = self.backend.get_dtype(g_factor)
-
-            lam_a, q_a = self.backend.eigh(
-                self.backend.cast(a_factor, self.backend.float64_dtype())
-            )
-            lam_g, q_g = self.backend.eigh(
-                self.backend.cast(g_factor, self.backend.float64_dtype())
-            )
-
-            lam_a = self.backend.cast(lam_a, a_dtype)
-            q_a = self.backend.cast(q_a, a_dtype)
-            lam_g = self.backend.cast(lam_g, g_dtype)
-            q_g = self.backend.cast(q_g, g_dtype)
-
-            lam_g_for_outer = self.backend.cast(lam_g, self.backend.get_dtype(lam_a))
-            kron_eigs = self.backend.reshape(self.backend.outer(lam_g_for_outer, lam_a), (-1,))
-            denom = self.backend.maximum(kron_eigs + damping, 1e-12)
-
-            self.Q_A[idx] = q_a
-            self.Q_G[idx] = q_g
-            self.kron_inv_eigs[idx] = 1.0 / denom
-
-    def _symmetrize_factor(self, factor: Any) -> Any:
-        """Return the symmetric part of a factor matrix."""
-        return 0.5 * (factor + self.backend.transpose(factor))
-
-    @property
-    def supports_query_preconditioning(self) -> bool:
-        """KfacIHVP supports query-side preconditioning."""
-        return True
-
-    def precondition_gradient_per_module(self, gradient: Any) -> Any:
-        """
-        Apply the K-FAC IHVP to a flat gradient and return per-module tensors.
-
-        The result for each layer is a 2-D matrix in the framework's native
-        weight layout: ``(n_in_eff, n_out)`` for TensorFlow and
-        ``(n_out, n_in_eff)`` for PyTorch.
-
-        Parameters
-        ----------
-        gradient
-            Flat gradient tensor of shape ``(batch, nb_params)``.
-
-        Returns
-        -------
-        per_module
-            A dict mapping layer index to a tensor of shape
-            ``(batch, n_in_eff, n_out)`` (TF) or ``(batch, n_out, n_in_eff)``
-            (PyTorch) for each supported layer.
-        """
-        # Reuse the full IHVP computation path then slice per module
-        ihvp_full = self._compute_ihvp_single_batch((gradient,), use_gradient=False)
-        # ihvp_full has shape (nb_params, batch); transpose to (batch, nb_params)
-        ihvp_t = self.backend.transpose(ihvp_full)
-        return self.reshape_gradient_per_module(ihvp_t)
-
-    def reshape_gradient_per_module(self, gradient: Any) -> Any:
-        """Reshape flat gradients into K-FAC module tensors."""
-        grads = self.backend.reshape(gradient, (-1, self.model.nb_params))
-        batch_size = self.backend.get_batch_size(grads)
-
-        per_module: Any = {}
-        for info in self.layer_map.layers_info:
-            idx = info.layer_idx
-            if idx not in self.kron_inv_eigs:
-                continue
-
-            layer_slice = grads[:, info.flat_start:info.flat_end]
-            q_a = self.Q_A[idx]
-            q_g = self.Q_G[idx]
-            n_out = int(self.backend.tensor_shape(q_g)[0])
-            n_in_eff = int(self.backend.tensor_shape(q_a)[0])
-            if self.backend.framework.value == "tensorflow":
-                per_module[idx] = self.backend.reshape(layer_slice, (batch_size, n_in_eff, n_out))
-            else:
-                per_module[idx] = self.backend.reshape(layer_slice, (batch_size, n_out, n_in_eff))
-        return per_module
-
-    def _compute_ihvp_single_batch(self, group_batch: Tuple[Any, ...], use_gradient: bool = True) -> Any:
-        """
-        Compute K-FAC IHVP for a single batch.
-
-        For each supported layer, extracts the gradient slice, rotates it in the
-        Kronecker eigenbasis, applies the inverse damped eigenvalues, rotates
-        back, and writes the result to the flat vector.
-
-        Parameters
-        ----------
-        group_batch
-            A tuple with a single batch of tensors.
-        use_gradient
-            If True, compute gradients from the batch; otherwise treat batch[0]
-            as pre-computed gradient vectors.
-
-        Returns
-        -------
-        ihvp
-            Tensor of shape ``(nb_params, batch_size)``.
-        """
-        if use_gradient:
-            grads = self.backend.reshape(
-                self.model.batch_jacobian_tensor(group_batch),
-                (-1, self.model.nb_params)
-            )
-        else:
-            grads = self.backend.reshape(group_batch[0], (-1, self.model.nb_params))
-
-        batch_size = self.backend.get_batch_size(grads)
-
-        # Start with zeros (unsupported layers contribute nothing)
-        result = self.backend.zeros_like(grads)
-
-        for info in self.layer_map.layers_info:
-            idx = info.layer_idx
-            if idx not in self.kron_inv_eigs:
-                continue
-
-            # Extract per-layer gradient slice: (batch, layer_params)
-            layer_grads = grads[:, info.flat_start:info.flat_end]
-
-            q_a = self.Q_A[idx]  # (n_in_eff, n_in_eff)
-            q_g = self.Q_G[idx]  # (n_out, n_out)
-            inv_eigs = self.kron_inv_eigs[idx]  # (n_out * n_in_eff,)
-
-            n_out = int(self.backend.tensor_shape(q_g)[0])
-            n_in_eff = int(self.backend.tensor_shape(q_a)[0])
-
-            q_g_t = self.backend.transpose(q_g)
-            q_a_t = self.backend.transpose(q_a)
-
-            if self.backend.framework.value == "tensorflow":
-                v_mat = self.backend.reshape(layer_grads, (batch_size, n_in_eff, n_out))
-
-                # Rotate: V'_tf = Q_A^T @ V_tf @ Q_G.
-                v_rotated = self.backend.matmul(
-                    self.backend.matmul(q_a_t, v_mat),
-                    q_g,
+                lam_g_for_outer = self.backend.cast(lam_g, self.backend.get_dtype(lam_a))
+                kron_eigs = self.backend.reshape(self.backend.outer(lam_g_for_outer, lam_a), (-1,))
+                damping_t = self.backend.constant(
+                    self.damping,
+                    dtype=self.backend.get_dtype(kron_eigs),
+                )
+                damping_t = self.backend.to_device(damping_t, reference=kron_eigs)
+                lam_damped = kron_eigs + damping_t
+                inv_eigs = _safe_inverse_eigenvalues(
+                    lam_damped,
+                    self.backend,
+                    layer_idx=idx,
+                    singular_block_policy=self.singular_block_policy,
                 )
 
-                # Convert inverse eigenvalues to TF flattening order.
-                inv_mat = self.backend.reshape(inv_eigs, (n_out, n_in_eff))
-                inv_tf = self.backend.reshape(self.backend.transpose(inv_mat), (-1,))
-
-                v_rot_flat = self.backend.reshape(v_rotated, (batch_size, -1))
-                v_scaled = v_rot_flat * self.backend.expand_dims(inv_tf, axis=0)
-                v_scaled_mat = self.backend.reshape(v_scaled, (batch_size, n_in_eff, n_out))
-
-                ihvp_layer = self.backend.matmul(
-                    self.backend.matmul(q_a, v_scaled_mat),
-                    q_g_t,
-                )
-            else:
-                v_mat = self.backend.reshape(layer_grads, (batch_size, n_out, n_in_eff))
-
-                # Rotate: V' = Q_G^T @ V @ Q_A.
-                v_rotated = self.backend.matmul(
-                    self.backend.matmul(q_g_t, v_mat),
-                    q_a,
-                )
-
-                v_rot_flat = self.backend.reshape(v_rotated, (batch_size, -1))
-                v_scaled = v_rot_flat * self.backend.expand_dims(inv_eigs, axis=0)
-                v_scaled_mat = self.backend.reshape(v_scaled, (batch_size, n_out, n_in_eff))
-
-                ihvp_layer = self.backend.matmul(
-                    self.backend.matmul(q_g, v_scaled_mat),
-                    q_a_t,
-                )
-
-            # Flatten back to (batch, layer_params)
-            ihvp_flat = self.backend.reshape(ihvp_layer, (batch_size, -1))
-
-            result = self._write_layer_slice(result, ihvp_flat, info.flat_start, info.flat_end)
-
-        return self.backend.transpose(result)  # (nb_params, batch_size)
-
-    def _write_layer_slice(self, result: Any, values: Any, start: int, end: int) -> Any:
-        """Write *values* into columns [start:end] of *result*.
-
-        Since in-place assignment may not be supported by all backends, this
-        constructs a new tensor.
-        """
-        backend = self.backend
-        nb_params = int(backend.tensor_shape(result)[1])
-
-        parts = []
-        if start > 0:
-            parts.append(result[:, :start])
-        parts.append(values)
-        if end < nb_params:
-            parts.append(result[:, end:])
-
-        return backend.concat(parts, axis=1)
+                self.Q_A[idx] = q_a
+                self.Q_G[idx] = q_g
+                self.kron_inv_eigs[idx] = inv_eigs
+                self._build_inv_eig_views(idx, inv_eigs, info.n_out, info.n_in_eff)
 
     def _compute_hvp_single_batch(self, group_batch: Tuple[Any, ...], use_gradient: bool = True) -> Any:
         """HVP is not directly supported for K-FAC; raises NotImplementedError."""
@@ -1228,21 +1233,18 @@ class KfacIHVP(InverseHessianVectorProduct):
         )
 
 
-class EkfacIHVP(InverseHessianVectorProduct):
+class EkfacIHVP(_KroneckerIHVPBase):
     """
     Inverse-Hessian-Vector Product approximation using Eigenvalue-corrected
     Kronecker-Factored Approximate Curvature (EK-FAC).
 
     EK-FAC improves upon K-FAC by:
-    1. Eigendecomposing each factor: ``A_l = Q_A Λ_A Q_A^T``,
-       ``G_l = Q_G Λ_G Q_G^T``.
-    2. Rotating the gradient into the eigenbasis.
-    3. Dividing by *corrected* diagonal eigenvalues estimated from training data.
-    4. Rotating back.
-
-    This yields a more accurate IHVP at modest extra cost and is the method
-    recommended by Grosse et al. (2023) for large-scale influence function
-    computation.
+    1. Eigendecomposing each factor: ``A_l = Q_A Lambda_A Q_A^T``,
+       ``G_l = Q_G Lambda_G Q_G^T``.
+    2. Rotating per-example parameter gradients into the eigenbasis and
+       estimating corrected diagonal eigenvalues ``Lambda_corrected``.
+    3. Applying damping (either scalar ``damping`` or Grosse et al. (2023)
+       relative per-layer damping ``damping * mean(Lambda_l)``) and inverting.
 
     Parameters
     ----------
@@ -1251,7 +1253,11 @@ class EkfacIHVP(InverseHessianVectorProduct):
     train_dataset
         A batched dataset for estimating the factors and corrected eigenvalues.
     damping
-        Tikhonov damping added to the corrected eigenvalues before inversion.
+        Tikhonov damping parameter. When ``damping_mode="scalar"`` (default),
+        this is a fixed scalar added to every layer's eigenvalues (defaults to
+        ``1e-4`` when ``None``). When ``damping_mode="relative"``, each layer
+        uses ``lambda_l = damping * mean(Lambda_l)`` (defaults to ``0.1`` when
+        ``None``, following Grosse et al., 2023).
     target_layers
         Optional list of layer indices to restrict EK-FAC to.
     n_ekfac_samples
@@ -1264,7 +1270,7 @@ class EkfacIHVP(InverseHessianVectorProduct):
         Optional number of supported layers to process per pass while computing
         factors. ``None`` means all supported layers at once.
     offload_activations_to_cpu
-        If ``True``, hook-captured activations/gradients are offloaded to CPU
+        If ``True``, captured activations/gradients are offloaded to CPU
         between capture and factor accumulation.
     data_partition_size
         Optional number of batches per data partition during factor estimation.
@@ -1285,13 +1291,20 @@ class EkfacIHVP(InverseHessianVectorProduct):
     overwrite_factors
         If ``True``, ignore any existing checkpoint at ``factors_path`` and
         recompute factors before saving.
+    damping_mode
+        Damping schedule: ``"scalar"`` (default, compatibility) or
+        ``"relative"`` (``lambda_l = damping * mean(Lambda_l)``).
+    singular_block_policy
+        How to handle singular blocks (e.g. a zero-curvature layer under
+        ``damping_mode="relative"`` or ``damping=0``): ``"zero"`` (default,
+        pseudoinverse-like zeroing of singular directions) or ``"raise"``.
     """
 
     def __init__(
         self,
         model: InfluenceModel,
         train_dataset: Any,
-        damping: float = 1e-4,
+        damping: Optional[float] = None,
         target_layers: Optional[List[int]] = None,
         n_ekfac_samples: Optional[int] = None,
         fisher_type: str = "empirical",
@@ -1304,9 +1317,22 @@ class EkfacIHVP(InverseHessianVectorProduct):
         layer_collection: str = "top_level",
         factors_path: Optional[str] = None,
         overwrite_factors: bool = False,
+        damping_mode: str = "scalar",
+        singular_block_policy: str = "zero",
     ):
+        if damping_mode not in ("scalar", "relative"):
+            raise ValueError("damping_mode must be either 'scalar' or 'relative'.")
+        if singular_block_policy not in ("zero", "raise"):
+            raise ValueError("singular_block_policy must be either 'zero' or 'raise'.")
+
+        resolved_damping = (1e-4 if damping_mode == "scalar" else 0.1) if damping is None else float(damping)
+        if resolved_damping < 0:
+            raise ValueError("damping must be non-negative.")
+
         super().__init__(model, train_dataset)
-        self.damping = damping
+        self.damping = resolved_damping
+        self.damping_mode = damping_mode
+        self.singular_block_policy = singular_block_policy
         self.fisher_type = fisher_type
         self.factors_path = factors_path
         self.overwrite_factors = overwrite_factors
@@ -1359,185 +1385,39 @@ class EkfacIHVP(InverseHessianVectorProduct):
             if checkpoint_path is not None:
                 self.factors.save_to_dir(checkpoint_path)
 
-    @property
-    def supports_query_preconditioning(self) -> bool:
-        """EkfacIHVP supports query-side preconditioning."""
-        return True
+        # Precompute per-layer damped inverse eigenvalues outside autograd.
+        self.Q_A = self.factors.Q_A
+        self.Q_G = self.factors.Q_G
+        self.layer_damping: Dict[int, Any] = {}
+        self._inv_eigs_by_layer = {}
+        self._inv_eigs_tf_by_layer = {}
+        with _no_grad_context(self.backend):
+            for info in self.layer_map.layers_info:
+                idx = info.layer_idx
+                if idx not in self.factors.Q_A or idx not in self.factors.Lambda_corrected:
+                    continue
 
-    def precondition_gradient_per_module(self, gradient: Any) -> Any:
-        """
-        Apply the EK-FAC IHVP to a flat gradient and return per-module tensors.
-
-        The result for each layer is a 2-D matrix in the framework's native
-        weight layout: ``(n_in_eff, n_out)`` for TensorFlow and
-        ``(n_out, n_in_eff)`` for PyTorch.
-
-        Parameters
-        ----------
-        gradient
-            Flat gradient tensor of shape ``(batch, nb_params)``.
-
-        Returns
-        -------
-        per_module
-            A dict mapping layer index to a tensor of shape
-            ``(batch, n_in_eff, n_out)`` (TF) or ``(batch, n_out, n_in_eff)``
-            (PyTorch) for each supported layer.
-        """
-        ihvp_full = self._compute_ihvp_single_batch((gradient,), use_gradient=False)
-        ihvp_t = self.backend.transpose(ihvp_full)
-        return self.reshape_gradient_per_module(ihvp_t)
-
-    def reshape_gradient_per_module(self, gradient: Any) -> Any:
-        """Reshape flat gradients into EK-FAC module tensors."""
-        grads = self.backend.reshape(gradient, (-1, self.model.nb_params))
-        batch_size = self.backend.get_batch_size(grads)
-
-        per_module: Any = {}
-        for info in self.layer_map.layers_info:
-            idx = info.layer_idx
-            if idx not in self.factors.Q_A or idx not in self.factors.Lambda_corrected:
-                continue
-
-            layer_slice = grads[:, info.flat_start:info.flat_end]
-            q_a = self.factors.Q_A[idx]
-            q_g = self.factors.Q_G[idx]
-            n_out = int(self.backend.tensor_shape(q_g)[0])
-            n_in_eff = int(self.backend.tensor_shape(q_a)[0])
-            if self.backend.framework.value == "tensorflow":
-                per_module[idx] = self.backend.reshape(layer_slice, (batch_size, n_in_eff, n_out))
-            else:
-                per_module[idx] = self.backend.reshape(layer_slice, (batch_size, n_out, n_in_eff))
-        return per_module
-
-    def _compute_ihvp_single_batch(self, group_batch: Tuple[Any, ...], use_gradient: bool = True) -> Any:
-        """
-        Compute EK-FAC IHVP for a single batch.
-
-        Steps per layer (PyTorch / TF are handled symmetrically):
-
-        1. Extract per-layer gradient slice and reshape into a matrix whose
-           layout matches the framework's native weight storage order.
-        2. Rotate into the K-FAC eigenbasis.
-        3. Divide element-wise by ``(Lambda_corrected + damping)``.
-        4. Rotate back and flatten to the native flat gradient order.
-
-        Parameters
-        ----------
-        group_batch
-            A tuple with a single batch of tensors.
-        use_gradient
-            If True, compute gradients from the batch.
-
-        Returns
-        -------
-        ihvp
-            Tensor of shape ``(nb_params, batch_size)``.
-        """
-        if use_gradient:
-            grads = self.backend.reshape(
-                self.model.batch_jacobian_tensor(group_batch),
-                (-1, self.model.nb_params)
-            )
-        else:
-            grads = self.backend.reshape(group_batch[0], (-1, self.model.nb_params))
-
-        batch_size = self.backend.get_batch_size(grads)
-        backend = self.backend
-        result = backend.zeros_like(grads)
-
-        for info in self.layer_map.layers_info:
-            idx = info.layer_idx
-            if idx not in self.factors.Q_A or idx not in self.factors.Lambda_corrected:
-                continue
-
-            # Extract gradient slice
-            layer_grads = grads[:, info.flat_start:info.flat_end]
-
-            # Derive n_out and n_in_eff from the eigenvector matrices (always
-            # correctly dimensioned regardless of framework weight conventions).
-            q_a = self.factors.Q_A[idx]    # (n_in_eff, n_in_eff)
-            q_g = self.factors.Q_G[idx]    # (n_out, n_out)
-            lam_corr = self.factors.Lambda_corrected[idx]  # (n_out * n_in_eff,)
-
-            n_out = int(backend.tensor_shape(q_g)[0])
-            n_in_eff = int(backend.tensor_shape(q_a)[0])
-
-            q_g_t = backend.transpose(q_g)  # (n_out, n_out) — symmetric, but kept for clarity
-            q_a_t = backend.transpose(q_a)  # (n_in_eff, n_in_eff)
-
-            # Framework-aware reshape, rotate, divide, rotate-back, flatten.
-            #
-            # Lambda_corrected is stored as flatten((n_out, n_in_eff)) in both
-            # frameworks (since it's computed from Q_G/Q_A-rotated quantities
-            # that are framework-independent).
-            damping_tensor = backend.cast(
-                backend.constant(self.damping),
-                backend.get_dtype(lam_corr)
-            )
-            lam_damped = lam_corr + damping_tensor
-
-            if backend.framework.value == "tensorflow":
-                # TF flat gradient is in (n_in_eff, n_out) row-major order
-                v_mat = backend.reshape(layer_grads, (batch_size, n_in_eff, n_out))
-
-                # Rotate: V'_tf = Q_A^T @ V_tf @ Q_G  ->  (batch, n_in_eff, n_out)
-                # This equals (Q_G^T @ V @ Q_A)^T = V'^T
-                v_rotated = backend.matmul(backend.matmul(q_a_t, v_mat), q_g)
-
-                # Lambda_corrected is flat (n_out * n_in_eff,) from (n_out, n_in_eff).
-                # V'_tf is flat (n_in_eff * n_out,) from (n_in_eff, n_out).
-                # Transpose Lambda: reshape to (n_out, n_in_eff), transpose to
-                # (n_in_eff, n_out), flatten to (n_in_eff * n_out,).
-                lam_mat = backend.reshape(lam_damped, (n_out, n_in_eff))
-                lam_tf = backend.reshape(
-                    backend.transpose(lam_mat),  # (n_in_eff, n_out) — 2-D transpose is fine
-                    (-1,)
+                lam_corr = self.factors.Lambda_corrected[idx]
+                lam_dtype = self.backend.get_dtype(lam_corr)
+                scale_t = self.backend.to_device(
+                    self.backend.constant(self.damping, dtype=lam_dtype),
+                    reference=lam_corr,
                 )
+                if self.damping_mode == "relative":
+                    mean_lam = self.backend.reduce_mean(lam_corr)
+                    layer_lam = scale_t * mean_lam
+                else:
+                    layer_lam = scale_t
 
-                v_rot_flat = backend.reshape(v_rotated, (batch_size, -1))
-                v_divided = v_rot_flat / backend.expand_dims(lam_tf, axis=0)
-
-                # Reshape back to (batch, n_in_eff, n_out)
-                v_div_mat = backend.reshape(v_divided, (batch_size, n_in_eff, n_out))
-
-                # Rotate back: Q_A @ V''_tf @ Q_G^T  ->  (batch, n_in_eff, n_out)
-                ihvp_layer = backend.matmul(backend.matmul(q_a, v_div_mat), q_g_t)
-            else:
-                # PyTorch flat gradient is in (n_out, n_in_eff) row-major order
-                v_mat = backend.reshape(layer_grads, (batch_size, n_out, n_in_eff))
-
-                # Rotate: V' = Q_G^T @ V @ Q_A  ->  (batch, n_out, n_in_eff)
-                v_rotated = backend.matmul(backend.matmul(q_g_t, v_mat), q_a)
-
-                # Flatten, divide by lambda, unflatten
-                v_rot_flat = backend.reshape(v_rotated, (batch_size, -1))
-                v_divided = v_rot_flat / backend.expand_dims(lam_damped, axis=0)
-                v_div_mat = backend.reshape(v_divided, (batch_size, n_out, n_in_eff))
-
-                # Rotate back: Q_G @ V'' @ Q_A^T  ->  (batch, n_out, n_in_eff)
-                ihvp_layer = backend.matmul(backend.matmul(q_g, v_div_mat), q_a_t)
-
-            # Flatten back to (batch, layer_params) in the framework's native order
-            ihvp_flat = backend.reshape(ihvp_layer, (batch_size, -1))
-
-            result = self._write_layer_slice(result, ihvp_flat, info.flat_start, info.flat_end)
-
-        return backend.transpose(result)
-
-    def _write_layer_slice(self, result: Any, values: Any, start: int, end: int) -> Any:
-        """Write *values* into columns [start:end] of *result*."""
-        backend = self.backend
-        nb_params = int(backend.tensor_shape(result)[1])
-
-        parts = []
-        if start > 0:
-            parts.append(result[:, :start])
-        parts.append(values)
-        if end < nb_params:
-            parts.append(result[:, end:])
-
-        return backend.concat(parts, axis=1)
+                self.layer_damping[idx] = layer_lam
+                lam_damped = lam_corr + layer_lam
+                inv_eigs = _safe_inverse_eigenvalues(
+                    lam_damped,
+                    self.backend,
+                    layer_idx=idx,
+                    singular_block_policy=self.singular_block_policy,
+                )
+                self._build_inv_eig_views(idx, inv_eigs, info.n_out, info.n_in_eff)
 
     def _compute_hvp_single_batch(self, group_batch: Tuple[Any, ...], use_gradient: bool = True) -> Any:
         """HVP is not directly supported for EK-FAC; raises NotImplementedError."""

@@ -258,6 +258,7 @@ class KfacIHVPFactory(InverseHessianVectorProductFactory):
         layer_collection: str = "top_level",
         factors_path: Optional[str] = None,
         overwrite_factors: bool = False,
+        singular_block_policy: str = "zero",
     ):
         self.damping = damping
         self.target_layers = target_layers
@@ -271,6 +272,7 @@ class KfacIHVPFactory(InverseHessianVectorProductFactory):
         self.layer_collection = layer_collection
         self.factors_path = factors_path
         self.overwrite_factors = overwrite_factors
+        self.singular_block_policy = singular_block_policy
 
     def build(self, model_influence: InfluenceModel, dataset: DatasetLike) -> InverseHessianVectorProduct:
         """
@@ -304,6 +306,7 @@ class KfacIHVPFactory(InverseHessianVectorProductFactory):
             keep_accumulator_offload_artifacts=self.keep_accumulator_offload_artifacts,
             factors_path=self.factors_path,
             overwrite_factors=self.overwrite_factors,
+            singular_block_policy=self.singular_block_policy,
         )
 
 
@@ -348,7 +351,7 @@ class EkfacIHVPFactory(InverseHessianVectorProductFactory):
     """
     def __init__(
         self,
-        damping: float = 1e-4,
+        damping: Optional[float] = None,
         target_layers: Optional[list] = None,
         n_ekfac_samples: Optional[int] = None,
         fisher_type: str = "empirical",
@@ -361,8 +364,10 @@ class EkfacIHVPFactory(InverseHessianVectorProductFactory):
         layer_collection: str = "top_level",
         factors_path: Optional[str] = None,
         overwrite_factors: bool = False,
+        damping_mode: str = "scalar",
+        singular_block_policy: str = "zero",
     ):
-        self.damping = damping
+        self.damping = (1e-4 if damping_mode == "scalar" else 0.1) if damping is None else damping
         self.target_layers = target_layers
         self.n_ekfac_samples = n_ekfac_samples
         self.fisher_type = fisher_type
@@ -375,6 +380,8 @@ class EkfacIHVPFactory(InverseHessianVectorProductFactory):
         self.layer_collection = layer_collection
         self.factors_path = factors_path
         self.overwrite_factors = overwrite_factors
+        self.damping_mode = damping_mode
+        self.singular_block_policy = singular_block_policy
 
     def build(self, model_influence: InfluenceModel, dataset: DatasetLike) -> InverseHessianVectorProduct:
         """
@@ -409,4 +416,6 @@ class EkfacIHVPFactory(InverseHessianVectorProductFactory):
             keep_accumulator_offload_artifacts=self.keep_accumulator_offload_artifacts,
             factors_path=self.factors_path,
             overwrite_factors=self.overwrite_factors,
+            damping_mode=self.damping_mode,
+            singular_block_policy=self.singular_block_policy,
         )

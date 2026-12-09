@@ -10,40 +10,94 @@ eigenvalue-corrected variant (EK-FAC) as described in:
 
 - Martens & Grosse (2015), "Optimizing Neural Networks with Kronecker-Factored
   Approximate Curvature"
+- Grosse & Martens (2016), "A Kronecker-Factored Approximate Fisher Matrix for
+  Convolution Layers"
 - Grosse et al. (2023), "Studying Large Language Model Generalization with Influence
   Functions" (arXiv:2308.03296)
 
-K-FAC approximates the Fisher information matrix block-diagonally per layer, factoring
-each block as a Kronecker product of input activation covariance (A) and output gradient
-covariance (G).  EK-FAC refines this by eigendecomposing the factors and estimating
-corrected diagonal eigenvalues.
+Computational contract
+----------------------
+* Each supported layer (``nn.Linear`` / ``Dense`` or ``nn.Conv2d`` / ``Conv2D``)
+  tracks its watched kernel and optional watched bias flat parameter spans
+  independently. A frozen or unwatched bias is excluded from the layer's
+  augmented input dimension.
+* Activations ``a`` and preactivation derivatives ``delta = dL/dz`` are paired
+  per invocation and kept on separate ``(example, position)`` axes.
+* For K-FAC, factors follow the K-FAC-expand scaling:
+  ``A_l = (1 / sum w_{s,t}) sum_{s,t} w_{s,t} a_{s,t} a_{s,t}^T`` and
+  ``G_l = (1 / N) sum_{s,t} delta_{s,t} delta_{s,t}^T`` (excluding masked
+  positions), so ``G_l kron A_l`` matches the expected scale of per-example
+  gradients under position independence for both summed and averaged losses.
+* For EK-FAC, each example's full parameter gradient matrix is formed across
+  all positions and repeated invocations,
+  ``M_s = sum_{c,t} delta_{s,c,t} a_{s,c,t}^T``, and corrected eigenvalues are
+  ``Lambda_l = (1 / N) sum_s (Q_G^T M_s Q_A)^2``, preserving cross-position
+  and cross-call terms.
+* ``fisher_type="empirical"`` differentiates the model's configured loss on the
+  observed targets; ``fisher_type="true"`` samples targets from the modeled
+  predictive distribution and differentiates that distribution's negative
+  log-likelihood score (rejecting unsupported loss configurations).
+* In PyTorch, captured activations/gradients are detached immediately and
+  factor accumulation, eigendecomposition, and diagonal correction execute
+  outside autograd.
 """
+from contextlib import nullcontext
+from dataclasses import dataclass
 import json
 import os
-import shutil
-import tempfile
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
 import warnings
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from ..types import DatasetLike, LossFunction, Tensor
+from ..utils.partitioning import (
+    atomic_write_directory,
+    chunk_items,
+    cleanup_partition_dir,
+    make_partition_dir,
+    merge_tensor_partitions_from_disk,
+    write_tensor_partition_to_disk,
+)
 from .backend import BaseBackend
 from .model_wrappers import BaseInfluenceModel
 
 
-def _chunk_layer_infos(layer_infos: List["LayerInfo"], chunk_size: int) -> List[List["LayerInfo"]]:
-    """Split layer infos into chunks of at most *chunk_size* entries."""
-    return [layer_infos[i:i + chunk_size] for i in range(0, len(layer_infos), chunk_size)]
-
-
-_FACTOR_CHECKPOINT_SCHEMA_VERSION = 1
+_FACTOR_CHECKPOINT_SCHEMA_VERSION = 2
 _FACTOR_CHECKPOINT_METADATA_FILE = "metadata.json"
+_CAPTURE_SEMANTICS_VERSION = "preactivation_per_example_v2"
+_KFAC_LOCATION_SCALING = "expand"
+_TRUE_FISHER_SCORE_SEMANTICS = "distribution_nll_v2"
 
 
-def _shape_to_list(shape: Tuple[int, ...]) -> List[Optional[int]]:
+def _no_grad_context(backend: BaseBackend) -> Any:
+    """Return a ``torch.no_grad()`` context manager on PyTorch, else a no-op."""
+    if backend.framework.value == "pytorch":
+        import torch
+
+        return torch.no_grad()
+    return nullcontext()
+
+
+def _detach_tensor(backend: BaseBackend, tensor: Any) -> Any:
+    """Detach a tensor from PyTorch autograd (no-op on TensorFlow)."""
+    if backend.framework.value == "pytorch" and hasattr(tensor, "detach"):
+        return tensor.detach()
+    return tensor
+
+
+def _to_int(value: Any) -> int:
+    """Convert backend scalar values to Python int."""
+    try:
+        return int(value)
+    except TypeError:
+        return int(value.numpy())
+
+
+def _shape_to_list(shape: Optional[Tuple[int, ...]]) -> Optional[List[Optional[int]]]:
     """Convert tensor shape tuples to JSON-serializable lists."""
+    if shape is None:
+        return None
     serialized_shape: List[Optional[int]] = []
     for dim in shape:
         if dim is None:
@@ -63,35 +117,18 @@ def _serialize_layer_infos(layer_infos: List["LayerInfo"]) -> List[Dict[str, Any
                 "layer_idx": int(info.layer_idx),
                 "flat_start": int(info.flat_start),
                 "flat_end": int(info.flat_end),
+                "weight_flat_start": int(info.weight_flat_start),
+                "weight_flat_end": int(info.weight_flat_end),
+                "bias_flat_start": None if info.bias_flat_start is None else int(info.bias_flat_start),
+                "bias_flat_end": None if info.bias_flat_end is None else int(info.bias_flat_end),
                 "has_bias": bool(info.has_bias),
                 "weight_shape": _shape_to_list(info.weight_shape),
+                "bias_shape": _shape_to_list(info.bias_shape),
+                "n_in": int(info.n_in),
+                "n_out": int(info.n_out),
             }
         )
     return serialized
-
-
-def _remove_path(path: str) -> None:
-    """Remove a file or directory if it exists."""
-    if not os.path.exists(path):
-        return
-    if os.path.isdir(path):
-        shutil.rmtree(path)
-    else:
-        os.remove(path)
-
-
-def _atomic_write_directory(target_dir: str, writer: Callable[[str], None]) -> None:
-    """Atomically write a checkpoint directory by replacing it at the end."""
-    parent_dir = os.path.dirname(target_dir) or "."
-    os.makedirs(parent_dir, exist_ok=True)
-    tmp_dir = tempfile.mkdtemp(prefix=".tmp_kfac_", dir=parent_dir)
-    try:
-        writer(tmp_dir)
-        _remove_path(target_dir)
-        os.replace(tmp_dir, target_dir)
-    except Exception:
-        _remove_path(tmp_dir)
-        raise
 
 
 def _read_checkpoint_metadata(path: str) -> Dict[str, Any]:
@@ -137,7 +174,22 @@ def _validate_checkpoint_compatibility(
     if schema_version != _FACTOR_CHECKPOINT_SCHEMA_VERSION:
         raise ValueError(
             "Unsupported factor checkpoint schema version "
-            f"{schema_version!r}; expected {_FACTOR_CHECKPOINT_SCHEMA_VERSION}."
+            f"{schema_version!r}; expected {_FACTOR_CHECKPOINT_SCHEMA_VERSION}. "
+            "Recompute factors with overwrite_factors=True."
+        )
+
+    capture_semantics = metadata.get("capture_semantics")
+    if capture_semantics != _CAPTURE_SEMANTICS_VERSION:
+        raise ValueError(
+            "Factor checkpoint capture_semantics mismatch: "
+            f"expected '{_CAPTURE_SEMANTICS_VERSION}', got {capture_semantics!r}."
+        )
+
+    location_scaling = metadata.get("kfac_location_scaling")
+    if location_scaling != _KFAC_LOCATION_SCALING:
+        raise ValueError(
+            "Factor checkpoint kfac_location_scaling mismatch: "
+            f"expected '{_KFAC_LOCATION_SCALING}', got {location_scaling!r}."
         )
 
     method = metadata.get("method")
@@ -152,6 +204,14 @@ def _validate_checkpoint_compatibility(
             "Factor checkpoint fisher_type mismatch: "
             f"expected '{expected_fisher_type}', got '{fisher_type}'."
         )
+
+    if expected_fisher_type == "true":
+        score_semantics = metadata.get("true_fisher_score_semantics")
+        if score_semantics != _TRUE_FISHER_SCORE_SEMANTICS:
+            raise ValueError(
+                "Factor checkpoint true_fisher_score_semantics mismatch: "
+                f"expected '{_TRUE_FISHER_SCORE_SEMANTICS}', got {score_semantics!r}."
+            )
 
     checkpoint_nb_params = metadata.get("nb_params")
     if checkpoint_nb_params != int(model.nb_params):
@@ -186,7 +246,19 @@ def _validate_checkpoint_compatibility(
             f"expected '{layer_map.layer_collection}', got '{layer_collection}'."
         )
 
-    compared_fields = ("layer_name", "layer_idx", "flat_start", "flat_end", "has_bias", "weight_shape")
+    compared_fields = (
+        "layer_name",
+        "layer_idx",
+        "weight_flat_start",
+        "weight_flat_end",
+        "bias_flat_start",
+        "bias_flat_end",
+        "has_bias",
+        "weight_shape",
+        "bias_shape",
+        "n_in",
+        "n_out",
+    )
     for layer_position, (saved_layer, current_layer) in enumerate(zip(checkpoint_layers, current_layers)):
         if not isinstance(saved_layer, dict):
             raise ValueError(
@@ -238,6 +310,284 @@ def _load_tensor_from_checkpoint(
 
 
 # ---------------------------------------------------------------------------
+# Shared math & layout helpers
+# ---------------------------------------------------------------------------
+
+def symmetrize_and_eigh(matrix: Tensor, backend: BaseBackend) -> Tuple[Tensor, Tensor]:
+    """Symmetrize *matrix*, run float64 ``eigh`` outside autograd, clamp tiny negative noise."""
+    with _no_grad_context(backend):
+        mat = _detach_tensor(backend, matrix)
+        sym = 0.5 * (mat + backend.transpose(mat))
+        orig_dtype = backend.get_dtype(sym)
+        lam, eigvecs = backend.eigh(backend.cast(sym, backend.float64_dtype()))
+        lam = backend.maximum(lam, backend.zeros_like(lam))
+        return backend.cast(lam, orig_dtype), backend.cast(eigvecs, orig_dtype)
+
+
+def _derive_layer_dimensions(
+    layer: Any,
+    weight_shape: Tuple[int, ...],
+    backend: BaseBackend,
+) -> Tuple[int, int]:
+    """Return ``(n_in, n_out)`` for a supported Linear/Dense or Conv2d/Conv2D layer."""
+    if backend.framework.value == "pytorch":
+        if backend.is_linear_layer(layer):
+            if len(weight_shape) != 2:
+                raise ValueError(
+                    f"Unsupported PyTorch Linear weight shape {weight_shape}; expected 2-D."
+                )
+            return int(weight_shape[1]), int(weight_shape[0])
+        if backend.is_conv2d_layer(layer):
+            if len(weight_shape) != 4:
+                raise ValueError(
+                    f"Unsupported PyTorch Conv2d weight shape {weight_shape}; expected 4-D."
+                )
+            n_out = int(weight_shape[0])
+            n_in = int(weight_shape[1]) * int(weight_shape[2]) * int(weight_shape[3])
+            return n_in, n_out
+    else:
+        if backend.is_linear_layer(layer):
+            if len(weight_shape) != 2:
+                raise ValueError(
+                    f"Unsupported Keras Dense kernel shape {weight_shape}; expected 2-D."
+                )
+            return int(weight_shape[0]), int(weight_shape[1])
+        if backend.is_conv2d_layer(layer):
+            if len(weight_shape) != 4:
+                raise ValueError(
+                    f"Unsupported Keras Conv2D kernel shape {weight_shape}; expected 4-D."
+                )
+            n_in = int(weight_shape[0]) * int(weight_shape[1]) * int(weight_shape[2])
+            n_out = int(weight_shape[3])
+            return n_in, n_out
+
+    raise ValueError(f"Unsupported layer type {type(layer).__name__} for K-FAC.")
+
+
+def _keras_loss_option(loss_function: Any, key: str, default: Any = None) -> Any:
+    """Read a Keras loss configuration option across Keras 2 and Keras 3."""
+    if hasattr(loss_function, key):
+        return getattr(loss_function, key)
+    fn_kwargs = getattr(loss_function, "_fn_kwargs", None)
+    if isinstance(fn_kwargs, dict) and key in fn_kwargs:
+        return fn_kwargs[key]
+    get_config = getattr(loss_function, "get_config", None)
+    if callable(get_config):
+        try:
+            cfg = get_config()
+            if isinstance(cfg, dict) and key in cfg:
+                return cfg[key]
+        except Exception:  # pylint: disable=broad-except
+            pass
+    return default
+
+
+def _keras_has_nonlinear_activation(layer: Any) -> bool:
+    """Return whether a Keras layer has a non-identity inline activation."""
+    import tensorflow as tf
+
+    activation = getattr(layer, "activation", None)
+    if activation is None:
+        return False
+    if activation is tf.keras.activations.linear:
+        return False
+    return getattr(activation, "__name__", None) != "linear"
+
+
+def validate_layer_capture_support(info: "LayerInfo", backend: BaseBackend) -> None:
+    """Validate that a layer's configuration is faithfully supported by K-FAC factor capture."""
+    layer = info.layer
+    if backend.framework.value == "pytorch":
+        if backend.is_conv2d_layer(layer):
+            if getattr(layer, "groups", 1) != 1:
+                raise ValueError(
+                    f"Layer '{info.layer_name}' uses Conv2d groups={layer.groups}, "
+                    "which is not supported by K-FAC patch extraction (only groups=1 is supported)."
+                )
+            padding_mode = getattr(layer, "padding_mode", "zeros")
+            if padding_mode != "zeros":
+                raise ValueError(
+                    f"Layer '{info.layer_name}' uses Conv2d padding_mode='{padding_mode}', "
+                    "which is not supported by K-FAC patch extraction (only padding_mode='zeros' is supported)."
+                )
+            padding = getattr(layer, "padding", (0, 0))
+            if isinstance(padding, str):
+                if padding not in ("valid", "same"):
+                    raise ValueError(
+                        f"Layer '{info.layer_name}' uses unsupported Conv2d padding={padding!r}."
+                    )
+            elif isinstance(padding, int):
+                if padding < 0:
+                    raise ValueError(
+                        f"Layer '{info.layer_name}' uses negative Conv2d padding={padding!r}."
+                    )
+            elif (
+                isinstance(padding, tuple)
+                and len(padding) == 2
+                and all(isinstance(p, int) and p >= 0 for p in padding)
+            ):
+                pass
+            else:
+                raise ValueError(
+                    f"Layer '{info.layer_name}' uses unsupported Conv2d padding={padding!r}."
+                )
+        return
+
+    # TensorFlow / Keras validation
+    import tensorflow as tf
+
+    if getattr(layer, "lora_enabled", False):
+        raise ValueError(
+            f"Layer '{info.layer_name}' has LoRA enabled, which is not supported by K-FAC capture."
+        )
+    if getattr(layer, "quantization_mode", None) is not None:
+        raise ValueError(
+            f"Layer '{info.layer_name}' uses quantization_mode={layer.quantization_mode!r}, "
+            "which is not supported by K-FAC capture."
+        )
+
+    if backend.is_conv2d_layer(layer):
+        data_format = getattr(layer, "data_format", "channels_last")
+        if data_format != "channels_last":
+            raise ValueError(
+                f"Layer '{info.layer_name}' uses Conv2D data_format='{data_format}', "
+                "which is not supported by K-FAC patch extraction (only 'channels_last' is supported)."
+            )
+        groups = getattr(layer, "groups", 1)
+        if groups != 1:
+            raise ValueError(
+                f"Layer '{info.layer_name}' uses Conv2D groups={groups}, "
+                "which is not supported by K-FAC patch extraction (only groups=1 is supported)."
+            )
+        padding = getattr(layer, "padding", "valid")
+        if not isinstance(padding, str) or padding.lower() not in ("valid", "same"):
+            raise ValueError(
+                f"Layer '{info.layer_name}' uses unsupported Conv2D padding={padding!r} "
+                "(only 'valid' and 'same' are supported)."
+            )
+        dilation_rate = getattr(layer, "dilation_rate", (1, 1))
+        if not (isinstance(dilation_rate, (tuple, list)) and len(dilation_rate) == 2):
+            raise ValueError(
+                f"Layer '{info.layer_name}' uses unsupported Conv2D dilation_rate={dilation_rate!r}."
+            )
+        strides = getattr(layer, "strides", (1, 1))
+        if any(int(s) > 1 for s in strides) and any(int(d) > 1 for d in dilation_rate):
+            raise ValueError(
+                f"Layer '{info.layer_name}' combines strides={strides} with dilation_rate={dilation_rate}, "
+                "which is not supported by K-FAC patch extraction."
+            )
+
+    if _keras_has_nonlinear_activation(layer):
+        if type(layer) not in (tf.keras.layers.Dense, tf.keras.layers.Conv2D):
+            raise ValueError(
+                f"Layer '{info.layer_name}' ({type(layer).__name__}) has an inline activation "
+                "on a custom subclass; K-FAC cannot faithfully extract its preactivation derivative. "
+                "Separate the activation into its own layer."
+            )
+
+
+def pack_layer_gradient(
+    grads: Tensor,
+    info: "LayerInfo",
+    backend: BaseBackend,
+) -> Tensor:
+    """Pack a layer's watched flat gradient slice(s) into its augmented matrix layout.
+
+    * TensorFlow: ``(batch, n_in_eff, n_out)`` with bias as the last row when watched.
+    * PyTorch: ``(batch, n_out, n_in_eff)`` with bias as the last column when watched.
+    """
+    batch_size = backend.get_batch_size(grads)
+    weight_slice = grads[:, info.weight_flat_start:info.weight_flat_end]
+
+    if backend.framework.value == "tensorflow":
+        mat = backend.reshape(weight_slice, (batch_size, info.n_in, info.n_out))
+        if info.has_bias:
+            assert info.bias_flat_start is not None and info.bias_flat_end is not None
+            bias_slice = grads[:, info.bias_flat_start:info.bias_flat_end]
+            bias_row = backend.reshape(bias_slice, (batch_size, 1, info.n_out))
+            mat = backend.concat([mat, bias_row], axis=1)
+        return mat
+
+    mat = backend.reshape(weight_slice, (batch_size, info.n_out, info.n_in))
+    if info.has_bias:
+        assert info.bias_flat_start is not None and info.bias_flat_end is not None
+        bias_slice = grads[:, info.bias_flat_start:info.bias_flat_end]
+        bias_col = backend.reshape(bias_slice, (batch_size, info.n_out, 1))
+        mat = backend.concat([mat, bias_col], axis=2)
+    return mat
+
+
+def unpack_layer_gradient(
+    layer_mat: Tensor,
+    info: "LayerInfo",
+    backend: BaseBackend,
+) -> List[Tuple[int, int, Tensor]]:
+    """Unpack an augmented layer matrix back into ``(flat_start, flat_end, flat_tensor)`` spans."""
+    batch_size = backend.get_batch_size(layer_mat)
+    spans: List[Tuple[int, int, Tensor]] = []
+
+    if backend.framework.value == "tensorflow":
+        weight_mat = layer_mat[:, :info.n_in, :]
+        weight_flat = backend.reshape(weight_mat, (batch_size, info.n_in * info.n_out))
+        spans.append((info.weight_flat_start, info.weight_flat_end, weight_flat))
+        if info.has_bias:
+            assert info.bias_flat_start is not None and info.bias_flat_end is not None
+            bias_mat = layer_mat[:, info.n_in:, :]
+            bias_flat = backend.reshape(bias_mat, (batch_size, info.n_out))
+            spans.append((info.bias_flat_start, info.bias_flat_end, bias_flat))
+        return spans
+
+    weight_mat = layer_mat[:, :, :info.n_in]
+    weight_flat = backend.reshape(weight_mat, (batch_size, info.n_out * info.n_in))
+    spans.append((info.weight_flat_start, info.weight_flat_end, weight_flat))
+    if info.has_bias:
+        assert info.bias_flat_start is not None and info.bias_flat_end is not None
+        bias_mat = layer_mat[:, :, info.n_in:]
+        bias_flat = backend.reshape(bias_mat, (batch_size, info.n_out))
+        spans.append((info.bias_flat_start, info.bias_flat_end, bias_flat))
+    return spans
+
+
+def assemble_flat_gradients(
+    spans: Sequence[Tuple[int, int, Tensor]],
+    batch_size: Any,
+    nb_params: int,
+    reference_tensor: Tensor,
+    backend: BaseBackend,
+) -> Tensor:
+    """Assemble per-parameter spans into a single ``(batch, nb_params)`` tensor in one concat."""
+    if not spans:
+        return backend.zeros_like(reference_tensor)
+
+    sorted_spans = sorted(spans, key=lambda item: item[0])
+    dtype = backend.get_dtype(reference_tensor)
+    parts: List[Tensor] = []
+    cursor = 0
+
+    for start, end, tensor in sorted_spans:
+        if start < cursor:
+            raise ValueError(
+                f"Overlapping parameter spans detected during flat assembly: "
+                f"span [{start}, {end}) starts before cursor {cursor}."
+            )
+        if start > cursor:
+            gap = backend.zeros((batch_size, start - cursor), dtype=dtype)
+            gap = backend.to_device(gap, reference=reference_tensor)
+            parts.append(gap)
+        parts.append(tensor)
+        cursor = end
+
+    if cursor < nb_params:
+        tail = backend.zeros((batch_size, nb_params - cursor), dtype=dtype)
+        tail = backend.to_device(tail, reference=reference_tensor)
+        parts.append(tail)
+
+    if len(parts) == 1:
+        return parts[0]
+    return backend.concat(parts, axis=1)
+
+
+# ---------------------------------------------------------------------------
 # Helper data structures
 # ---------------------------------------------------------------------------
 
@@ -255,18 +605,35 @@ class LayerInfo:
         Index of the layer in the selected collection order
         (top-level or recursive).
     weight_shape
-        Shape of the weight tensor as reported by the framework.  In PyTorch
-        this is ``(n_out, n_in)`` for Linear and ``(c_out, c_in, kH, kW)``
-        for Conv2d.  In TensorFlow it is ``(n_in, n_out)`` for Dense and
-        ``(kH, kW, c_in, c_out)`` for Conv2D.  Do **not** assume a fixed
-        dimension ordering — use the Kronecker factor matrix shapes to derive
-        ``n_out`` and ``n_in_eff`` instead.
+        Shape of the weight tensor as reported by the framework.
     has_bias
-        Whether the layer has a bias parameter.
+        Whether the layer has a bias parameter **and** that bias is watched
+        in ``model.weights``.
     flat_start
-        Start index of this layer's parameters in the flat gradient vector.
+        Start index of this layer's watched parameters in the flat gradient
+        vector (equals ``weight_flat_start`` when contiguous).
     flat_end
-        End index (exclusive) of this layer's parameters in the flat gradient vector.
+        End index (exclusive) of this layer's watched parameters when
+        contiguous (equals ``bias_flat_end`` if bias immediately follows
+        weight, otherwise ``weight_flat_end``). Prefer ``weight_flat_start/end``
+        and ``bias_flat_start/end`` when slicing.
+    weight_flat_start
+        Start index of this layer's kernel/weight in the flat gradient vector.
+    weight_flat_end
+        End index (exclusive) of this layer's kernel/weight in the flat vector.
+    bias_flat_start
+        Start index of this layer's bias in the flat gradient vector, or ``None``
+        when no bias is watched.
+    bias_flat_end
+        End index (exclusive) of this layer's bias in the flat gradient vector,
+        or ``None`` when no bias is watched.
+    bias_shape
+        Shape of the watched bias tensor, or ``None`` when no bias is watched.
+    n_in
+        Effective input feature size of the kernel (``in_features`` for Linear,
+        ``c_in * kH * kW`` for Conv2d), excluding bias.
+    n_out
+        Output feature size of the kernel (``out_features`` / ``c_out``).
     """
     layer: Any
     layer_name: str
@@ -275,15 +642,27 @@ class LayerInfo:
     has_bias: bool
     flat_start: int
     flat_end: int
+    weight_flat_start: int = 0
+    weight_flat_end: int = 0
+    bias_flat_start: Optional[int] = None
+    bias_flat_end: Optional[int] = None
+    bias_shape: Optional[Tuple[int, ...]] = None
+    n_in: int = 0
+    n_out: int = 0
+
+    @property
+    def n_in_eff(self) -> int:
+        """Input dimension including the homogeneous bias coordinate if watched."""
+        return self.n_in + (1 if self.has_bias else 0)
+
+    @property
+    def total_watched_params(self) -> int:
+        """Total number of watched scalar parameters for this layer."""
+        return self.n_out * self.n_in_eff
 
 
 class LayerParameterMap:
     """Maps between flat gradient vectors and per-layer matrix representations.
-
-    This mirrors the ``ForwardOverBackwardHVP._weight_slices`` pattern but
-    adds layer-level bookkeeping needed by K-FAC: the map only includes
-    *supported* (Linear / Conv2d) layers and records their position within the
-    complete flat gradient vector.
 
     Parameters
     ----------
@@ -328,14 +707,9 @@ class LayerParameterMap:
         weights = model.weights
 
         def _iter_weight_keys(weight: Any) -> List[Tuple[str, Any]]:
-            """Return matching keys for a weight object across backend wrappers.
-
-            PyTorch parameters are stable Python objects, so ``id(param)`` is
-            sufficient. TensorFlow/Keras can expose wrapped variable objects
-            (e.g. KerasVariable vs. ResourceVariable), so we include both
-            object-id and name-based keys from common wrapper attributes.
-            """
-            keys: List[Tuple[str, Any]] = []
+            """Return matching keys for a weight object across backend wrappers."""
+            id_keys: List[Tuple[str, Any]] = []
+            name_keys: List[Tuple[str, Any]] = []
             to_visit = [weight]
 
             normalize_weights = getattr(backend, "normalize_weights_to_watch", None)
@@ -361,13 +735,17 @@ class LayerParameterMap:
                     continue
                 seen_ids.add(current_id)
 
-                keys.append(("id", current_id))
+                id_keys.append(("id", current_id))
 
+                # Only include non-empty variable names (skip handle/value tensors
+                # whose .name can be empty or non-unique in TensorFlow eager mode).
                 current_name = getattr(current, "name", None)
-                if current_name is not None:
-                    keys.append(("name", str(current_name)))
+                if isinstance(current_name, str) and current_name and not hasattr(current, "numpy"):
+                    name_keys.append(("name", current_name))
+                elif isinstance(current_name, str) and current_name and hasattr(current, "assign"):
+                    name_keys.append(("name", current_name))
 
-                for attr_name in ("_variable", "variable", "_value", "value", "handle"):
+                for attr_name in ("_variable", "variable", "handle"):
                     attr_value = getattr(current, attr_name, None)
                     if callable(attr_value):
                         try:
@@ -377,10 +755,10 @@ class LayerParameterMap:
                     if attr_value is not None:
                         to_visit.append(attr_value)
 
-            return keys
+            return id_keys + name_keys
 
         # Build a mapping from backend-stable parameter keys to their position
-        # in the flat gradient vector (same logic as ForwardOverBackwardHVP).
+        # in the flat gradient vector.
         weight_key_to_flat: Dict[Tuple[str, Any], Tuple[int, int, Tuple[int, ...]]] = {}
         offset = 0
         for w in weights:
@@ -393,6 +771,8 @@ class LayerParameterMap:
                 if key not in weight_key_to_flat:
                     weight_key_to_flat[key] = flat_entry
             offset += size
+
+        seen_spans: List[Tuple[int, int, str]] = []
 
         for layer_idx, (layer_name, layer) in enumerate(all_named_layers):
             if target_layers is not None and layer_idx not in target_layers:
@@ -410,29 +790,78 @@ class LayerParameterMap:
                 continue
 
             weight, bias = backend.get_layer_weight_and_bias(layer)
-            weight_shape = backend.tensor_shape(weight)
+            weight_shape = tuple(int(d) for d in backend.tensor_shape(weight))
 
-            # Find the weight in the flat vector
-            flat_entry = None
+            weight_entry = None
             for key in _iter_weight_keys(weight):
                 if key in weight_key_to_flat:
-                    flat_entry = weight_key_to_flat[key]
+                    weight_entry = weight_key_to_flat[key]
                     break
 
-            if flat_entry is None:
-                # Weight not tracked (frozen, outside watched range, or wrapper mismatch)
-                continue
-
-            flat_start = flat_entry[0]
-            flat_end = flat_entry[1]
-
-            has_bias = bias is not None
-            if has_bias:
+            bias_entry = None
+            if bias is not None:
                 for key in _iter_weight_keys(bias):
                     if key in weight_key_to_flat:
-                        # Bias immediately follows weight in the flat vector
-                        flat_end = weight_key_to_flat[key][1]
+                        bias_entry = weight_key_to_flat[key]
                         break
+
+            if weight_entry is None:
+                if bias_entry is not None:
+                    raise ValueError(
+                        f"Layer {layer_idx} ('{normalized_layer_name}') has a watched bias "
+                        "parameter without its kernel/weight in model.weights. "
+                        "K-FAC requires the layer's kernel to be watched whenever its bias is watched."
+                    )
+                # Neither weight nor bias is tracked (frozen or outside watched range)
+                continue
+
+            n_in, n_out = _derive_layer_dimensions(layer, weight_shape, backend)
+            weight_flat_start, weight_flat_end, mapped_weight_shape = weight_entry
+            if weight_flat_end - weight_flat_start != n_in * n_out:
+                raise ValueError(
+                    f"Layer {layer_idx} ('{normalized_layer_name}') kernel flat span "
+                    f"[{weight_flat_start}, {weight_flat_end}) does not match kernel size "
+                    f"{n_in * n_out} (shape {mapped_weight_shape})."
+                )
+
+            has_bias = bias_entry is not None
+            bias_flat_start: Optional[int] = None
+            bias_flat_end: Optional[int] = None
+            bias_shape: Optional[Tuple[int, ...]] = None
+            if has_bias:
+                assert bias_entry is not None
+                bias_flat_start, bias_flat_end, raw_bias_shape = bias_entry
+                bias_shape = tuple(int(d) for d in raw_bias_shape)
+                if bias_flat_end - bias_flat_start != n_out:
+                    raise ValueError(
+                        f"Layer {layer_idx} ('{normalized_layer_name}') bias flat span "
+                        f"[{bias_flat_start}, {bias_flat_end}) does not match n_out={n_out} "
+                        f"(shape {bias_shape})."
+                    )
+
+            # Check for duplicate/shared parameter mapping conflicts
+            for span_start, span_end, prev_name in seen_spans:
+                if not (weight_flat_end <= span_start or weight_flat_start >= span_end):
+                    raise ValueError(
+                        f"Layer '{normalized_layer_name}' weight span [{weight_flat_start}, {weight_flat_end}) "
+                        f"overlaps previously mapped parameter span [{span_start}, {span_end}) from '{prev_name}'."
+                    )
+                if bias_flat_start is not None and bias_flat_end is not None:
+                    if not (bias_flat_end <= span_start or bias_flat_start >= span_end):
+                        raise ValueError(
+                            f"Layer '{normalized_layer_name}' bias span [{bias_flat_start}, {bias_flat_end}) "
+                            f"overlaps previously mapped parameter span [{span_start}, {span_end}) from '{prev_name}'."
+                        )
+            seen_spans.append((weight_flat_start, weight_flat_end, normalized_layer_name))
+            if bias_flat_start is not None and bias_flat_end is not None:
+                seen_spans.append((bias_flat_start, bias_flat_end, normalized_layer_name))
+
+            flat_start = weight_flat_start
+            if has_bias and bias_flat_start == weight_flat_end:
+                assert bias_flat_end is not None
+                flat_end = bias_flat_end
+            else:
+                flat_end = weight_flat_end
 
             self.layers_info.append(LayerInfo(
                 layer=layer,
@@ -442,6 +871,13 @@ class LayerParameterMap:
                 has_bias=has_bias,
                 flat_start=flat_start,
                 flat_end=flat_end,
+                weight_flat_start=weight_flat_start,
+                weight_flat_end=weight_flat_end,
+                bias_flat_start=bias_flat_start,
+                bias_flat_end=bias_flat_end,
+                bias_shape=bias_shape,
+                n_in=n_in,
+                n_out=n_out,
             ))
 
         if not self.layers_info:
@@ -453,6 +889,7 @@ class LayerParameterMap:
 
     @property
     def n_supported_layers(self) -> int:
+        """Return the number of supported layers tracked by this map."""
         return len(self.layers_info)
 
 
@@ -463,14 +900,15 @@ class LayerParameterMap:
 class KroneckerFactors:
     """Compute and store Kronecker factors A_l and G_l for each supported layer.
 
-    For a fully-connected layer with weight W of shape ``(n_out, n_in)``:
+    For a supported layer with kernel dimensions ``(n_in, n_out)`` and optional
+    watched bias:
 
-    * ``A_l = E[a_l a_l^T]``  — input activation covariance ``(n_in, n_in)``
-      (or ``(n_in+1, n_in+1)`` when bias is present, with the homogeneous "1"
-      appended to activations).
-    * ``G_l = E[g_l g_l^T]``  — output gradient covariance ``(n_out, n_out)``.
-
-    For Conv2d the activations are unfolded (im2col) before computing A.
+    * ``A_l = E_pos[a_l a_l^T]`` — input activation second moment of shape
+      ``(n_in_eff, n_in_eff)`` averaged over active positions (with homogeneous
+      ``1`` appended only when the layer's bias is watched).
+    * ``G_l = E_ex[sum_t delta_{l,t} delta_{l,t}^T]`` — preactivation derivative
+      second moment of shape ``(n_out, n_out)`` summed over active positions and
+      repeated uses per example, then averaged over examples (K-FAC-expand).
 
     Parameters
     ----------
@@ -483,13 +921,15 @@ class KroneckerFactors:
     layer_map
         Pre-computed ``LayerParameterMap``.
     fisher_type
-        Fisher variant used for curvature estimation: ``"empirical"`` (default)
-        or ``"true"``.
+        Fisher variant used for curvature estimation: ``"empirical"`` (default,
+        differentiating ``model.loss_function`` on observed targets) or ``"true"``
+        (sampling targets from the modeled predictive distribution and
+        differentiating that distribution's negative log-likelihood score).
     module_partition_size
         Optional number of supported layers to process per pass. ``None`` means
         process all supported layers together.
     offload_activations_to_cpu
-        If ``True``, hook-captured activations and gradients are moved to CPU
+        If ``True``, captured activations and derivatives are moved to CPU
         before accumulation and brought back to the compute device when needed.
     data_partition_size
         Optional number of batches per data partition.
@@ -532,6 +972,11 @@ class KroneckerFactors:
                 "accumulator_offload_mode must be one of 'none', 'memory', or 'disk'."
             )
 
+        for info in layer_map.layers_info:
+            validate_layer_capture_support(info, backend)
+        if fisher_type == "true":
+            self._validate_true_fisher_loss(model.loss_function)
+
         self.fisher_type = fisher_type
         self.module_partition_size = module_partition_size
         self.offload_activations_to_cpu = offload_activations_to_cpu
@@ -539,7 +984,6 @@ class KroneckerFactors:
         self.accumulator_offload_mode = accumulator_offload_mode
         self.accumulator_offload_dir = accumulator_offload_dir
         self.keep_accumulator_offload_artifacts = keep_accumulator_offload_artifacts
-        self._true_fisher_warning_emitted = False
         self._factor_checkpoint: Optional[Dict[str, Any]] = None
         self.A: Dict[int, Tensor] = {}  # layer_idx -> A factor
         self.G: Dict[int, Tensor] = {}  # layer_idx -> G factor
@@ -556,6 +1000,11 @@ class KroneckerFactors:
         """Build common checkpoint metadata payload."""
         return {
             "schema_version": _FACTOR_CHECKPOINT_SCHEMA_VERSION,
+            "capture_semantics": _CAPTURE_SEMANTICS_VERSION,
+            "kfac_location_scaling": _KFAC_LOCATION_SCALING,
+            "true_fisher_score_semantics": (
+                _TRUE_FISHER_SCORE_SEMANTICS if self.fisher_type == "true" else None
+            ),
             "method": method,
             "fisher_type": self.fisher_type,
             "nb_params": int(self.model.nb_params),
@@ -563,15 +1012,11 @@ class KroneckerFactors:
             "module_partition_size": self.module_partition_size,
             "offload_activations_to_cpu": bool(self.offload_activations_to_cpu),
             "data_partition_size": self.data_partition_size,
-            "true_fisher_fallback_used": bool(self._true_fisher_warning_emitted),
             "layers": _serialize_layer_infos(self.layer_map.layers_info),
         }
 
     def save_to_dir(self, path: str) -> None:
-        """Serialize computed K-FAC factors to *path*.
-
-        The checkpoint stores metadata and per-layer factor matrices.
-        """
+        """Serialize computed K-FAC factors to *path*."""
 
         def _writer(tmp_dir: str) -> None:
             metadata = self._build_checkpoint_metadata(method="kfac")
@@ -591,7 +1036,7 @@ class KroneckerFactors:
 
             _write_checkpoint_metadata(tmp_dir, metadata)
 
-        _atomic_write_directory(path, _writer)
+        atomic_write_directory(path, _writer, prefix=".tmp_kfac_")
 
     @classmethod
     def load_from_dir(
@@ -634,7 +1079,6 @@ class KroneckerFactors:
         instance.accumulator_offload_mode = accumulator_offload_mode
         instance.accumulator_offload_dir = accumulator_offload_dir
         instance.keep_accumulator_offload_artifacts = keep_accumulator_offload_artifacts
-        instance._true_fisher_warning_emitted = bool(metadata.get("true_fisher_fallback_used", False))
         instance._factor_checkpoint = None
         instance.A = {}
         instance.G = {}
@@ -670,27 +1114,80 @@ class KroneckerFactors:
 
         return instance
 
-    def _warn_true_fisher_fallback(self, loss_function: LossFunction) -> None:
-        """Warn once when true Fisher sampling is not supported for a loss."""
-        if self._true_fisher_warning_emitted:
-            return
+    def _validate_true_fisher_loss(self, loss_function: LossFunction) -> None:
+        """Validate that *loss_function* has a well-defined true Fisher score."""
+        if self.backend.framework.value == "pytorch":
+            from torch import nn  # pylint: disable=import-outside-toplevel
 
-        warnings.warn(
-            "fisher_type='true' is not supported for "
-            f"loss {type(loss_function).__name__}; falling back to empirical Fisher.",
-            stacklevel=2,
+            if isinstance(loss_function, nn.MSELoss):
+                return
+            if isinstance(loss_function, nn.CrossEntropyLoss):
+                if getattr(loss_function, "weight", None) is not None:
+                    raise ValueError(
+                        "fisher_type='true' does not support nn.CrossEntropyLoss with class weights."
+                    )
+                if float(getattr(loss_function, "label_smoothing", 0.0)) != 0.0:
+                    raise ValueError(
+                        "fisher_type='true' does not support nn.CrossEntropyLoss with label_smoothing != 0."
+                    )
+                return
+            if isinstance(loss_function, nn.BCEWithLogitsLoss):
+                if getattr(loss_function, "weight", None) is not None:
+                    raise ValueError(
+                        "fisher_type='true' does not support nn.BCEWithLogitsLoss with weight != None."
+                    )
+                if getattr(loss_function, "pos_weight", None) is not None:
+                    raise ValueError(
+                        "fisher_type='true' does not support nn.BCEWithLogitsLoss with pos_weight != None."
+                    )
+                return
+            if isinstance(loss_function, nn.BCELoss):
+                if getattr(loss_function, "weight", None) is not None:
+                    raise ValueError(
+                        "fisher_type='true' does not support nn.BCELoss with weight != None."
+                    )
+                return
+            raise ValueError(
+                f"fisher_type='true' is not supported for loss {type(loss_function).__name__}; "
+                "supported PyTorch losses are MSELoss, CrossEntropyLoss (unweighted, no label smoothing), "
+                "BCEWithLogitsLoss (unweighted), and BCELoss (unweighted)."
+            )
+
+        import tensorflow as tf
+
+        if isinstance(loss_function, tf.keras.losses.MeanSquaredError):
+            return
+        if isinstance(
+            loss_function,
+            (
+                tf.keras.losses.CategoricalCrossentropy,
+                tf.keras.losses.SparseCategoricalCrossentropy,
+                tf.keras.losses.BinaryCrossentropy,
+            ),
+        ):
+            if float(_keras_loss_option(loss_function, "label_smoothing", 0.0) or 0.0) != 0.0:
+                raise ValueError(
+                    f"fisher_type='true' does not support {type(loss_function).__name__} "
+                    "with label_smoothing != 0."
+                )
+            return
+        raise ValueError(
+            f"fisher_type='true' is not supported for loss {type(loss_function).__name__}; "
+            "supported TensorFlow losses are MeanSquaredError, CategoricalCrossentropy, "
+            "SparseCategoricalCrossentropy, and BinaryCrossentropy (with label_smoothing=0)."
         )
-        self._true_fisher_warning_emitted = True
 
     def _symmetrize_matrix(self, matrix: Tensor) -> Tensor:
-        """Return the symmetric part of a square matrix."""
-        return 0.5 * (matrix + self.backend.transpose(matrix))
+        """Return the symmetric part of a square matrix outside autograd."""
+        with _no_grad_context(self.backend):
+            mat = _detach_tensor(self.backend, matrix)
+            return 0.5 * (mat + self.backend.transpose(mat))
 
     def _iter_layer_partitions(self) -> List[List[LayerInfo]]:
         """Return layer partitions according to ``module_partition_size``."""
         if self.module_partition_size is None:
             return [self.layer_map.layers_info]
-        return _chunk_layer_infos(self.layer_map.layers_info, self.module_partition_size)
+        return chunk_items(self.layer_map.layers_info, self.module_partition_size)
 
     def _get_device_reference_tensor(self) -> Optional[Tensor]:
         """Return a tensor living on the target compute device."""
@@ -699,111 +1196,623 @@ class KroneckerFactors:
             return model_weights[0]
         return None
 
-    def _make_accumulator_partition_dir(self, prefix: str) -> str:
-        """Create a directory for temporary accumulator partition files."""
-        if self.accumulator_offload_dir is None:
-            return tempfile.mkdtemp(prefix=f"{prefix}_")
-
-        os.makedirs(self.accumulator_offload_dir, exist_ok=True)
-        return tempfile.mkdtemp(prefix=f"{prefix}_", dir=self.accumulator_offload_dir)
-
-    def _write_accumulator_partition_to_disk(
-        self,
-        partition_dir: str,
-        partition_idx: int,
-        tensors: Dict[str, Dict[int, Tensor]],
-        n_rows_per_layer: Dict[int, int],
-    ) -> str:
-        """Serialize one accumulator partition to a compressed ``.npz`` file."""
-        layer_indices_set = set(n_rows_per_layer.keys())
-        for tensor_dict in tensors.values():
-            layer_indices_set.update(tensor_dict.keys())
-        layer_indices = sorted(int(layer_idx) for layer_idx in layer_indices_set)
-
-        payload: Dict[str, np.ndarray] = {
-            "layer_indices": np.asarray(layer_indices, dtype=np.int64),
-        }
-        for layer_idx in layer_indices:
-            payload[f"rows_{layer_idx}"] = np.asarray([int(n_rows_per_layer.get(layer_idx, 0))], dtype=np.int64)
-            for tensor_name, tensor_dict in tensors.items():
-                if layer_idx not in tensor_dict:
-                    continue
-                tensor_array = np.asarray(self.backend.to_numpy(tensor_dict[layer_idx]))
-                payload[f"{tensor_name}_{layer_idx}"] = tensor_array
-
-        partition_path = os.path.join(partition_dir, f"partition_{partition_idx:06d}.npz")
-        np.savez(partition_path, **payload)
-        return partition_path
-
-    def _merge_accumulator_partitions_from_disk(
-        self,
-        partition_paths: List[str],
-        tensor_names: Tuple[str, ...],
-    ) -> Tuple[Dict[str, Dict[int, np.ndarray]], Dict[int, int]]:
-        """Load and merge accumulator partitions from disk."""
-        merged_tensors: Dict[str, Dict[int, np.ndarray]] = {name: {} for name in tensor_names}
-        merged_rows: Dict[int, int] = {}
-
-        for partition_path in partition_paths:
-            with np.load(partition_path, allow_pickle=False) as partition_data:
-                if "layer_indices" not in partition_data:
-                    raise ValueError(
-                        f"Invalid accumulator partition file '{partition_path}': missing layer_indices."
-                    )
-                layer_indices = [int(v) for v in np.asarray(partition_data["layer_indices"]).tolist()]
-
-                for layer_idx in layer_indices:
-                    rows_key = f"rows_{layer_idx}"
-                    if rows_key not in partition_data:
-                        raise ValueError(
-                            f"Invalid accumulator partition file '{partition_path}': missing '{rows_key}'."
-                        )
-                    n_rows = int(np.asarray(partition_data[rows_key]).reshape(-1)[0])
-                    merged_rows[layer_idx] = merged_rows.get(layer_idx, 0) + n_rows
-
-                    for tensor_name in tensor_names:
-                        tensor_key = f"{tensor_name}_{layer_idx}"
-                        if tensor_key not in partition_data:
-                            continue
-
-                        tensor_array = np.asarray(partition_data[tensor_key])
-                        if layer_idx not in merged_tensors[tensor_name]:
-                            merged_tensors[tensor_name][layer_idx] = tensor_array
-                        else:
-                            merged_tensors[tensor_name][layer_idx] = (
-                                merged_tensors[tensor_name][layer_idx] + tensor_array
-                            )
-
-        return merged_tensors, merged_rows
-
-    def _cleanup_accumulator_partition_dir(self, partition_dir: Optional[str]) -> None:
-        """Cleanup temporary accumulator partition files if requested."""
-        if partition_dir is None:
-            return
-        if self.keep_accumulator_offload_artifacts:
-            return
-        _remove_path(partition_dir)
-
     def _checkpoint_factor_accumulators(
         self,
         a_sums: Dict[int, Tensor],
         g_sums: Dict[int, Tensor],
-        n_rows_per_layer: Dict[int, int],
+        a_weights_per_layer: Dict[int, float],
+        n_examples_per_layer: Dict[int, int],
     ) -> None:
         """Store in-memory factor checkpoint state at data-partition boundaries."""
         self._factor_checkpoint = {
             "mode": "memory",
             "a_sums": a_sums,
             "g_sums": g_sums,
-            "n_rows_per_layer": n_rows_per_layer,
+            "a_weights_per_layer": a_weights_per_layer,
+            "n_examples_per_layer": n_examples_per_layer,
+            "n_rows_per_layer": n_examples_per_layer,
         }
+
+    # ------------------------------------------------------------------
+    # True Fisher NLL & mask/weight helpers
+    # ------------------------------------------------------------------
+
+    def _broadcast_weights_to_loss_pytorch(self, loss_tensor: Any, weights: Any) -> Any:
+        """Broadcast non-negative sample/position weights to match *loss_tensor*."""
+        w = weights.to(device=loss_tensor.device, dtype=loss_tensor.dtype)
+        while w.ndim < loss_tensor.ndim:
+            w = w.unsqueeze(-1)
+        return w
+
+    def _broadcast_weights_to_loss_tensorflow(self, loss_tensor: Any, weights: Any) -> Any:
+        """Broadcast non-negative sample/position weights to match *loss_tensor*."""
+        import tensorflow as tf
+
+        w = tf.cast(weights, loss_tensor.dtype)
+        while w.shape.rank is not None and loss_tensor.shape.rank is not None and w.shape.rank < loss_tensor.shape.rank:
+            w = tf.expand_dims(w, axis=-1)
+        return w
+
+    def _build_position_weights_for_invocation(
+        self,
+        batch_size: int,
+        n_positions: int,
+        sample_weight: Optional[Any],
+        y_true: Any,
+        loss_function: LossFunction,
+        reference_tensor: Any,
+    ) -> Optional[Tensor]:
+        """Derive per-position ``(B, T)`` weights/mask for an invocation, or ``None`` if uniform."""
+        backend = self.backend
+        dtype = backend.get_dtype(reference_tensor)
+
+        if backend.framework.value == "pytorch":
+            import torch  # pylint: disable=import-outside-toplevel
+            from torch import nn  # pylint: disable=import-outside-toplevel
+
+            device = reference_tensor.device
+            pos_w: Optional[torch.Tensor] = None
+
+            if sample_weight is not None:
+                sw = sample_weight.detach().to(device=device, dtype=dtype)
+                if sw.ndim == 1 and sw.shape[0] == batch_size:
+                    pos_w = sw.unsqueeze(1).expand(batch_size, n_positions)
+                elif sw.shape[0] == batch_size and sw.numel() == batch_size * n_positions:
+                    pos_w = sw.reshape(batch_size, n_positions)
+                elif sw.shape[0] == batch_size and n_positions == 1:
+                    # Per-output weights on a 2D layer: active if any output weight > 0
+                    reduced = sw.reshape(batch_size, -1).mean(dim=1, keepdim=True)
+                    pos_w = reduced
+
+            if isinstance(loss_function, nn.CrossEntropyLoss) and y_true is not None:
+                ignore_index = getattr(loss_function, "ignore_index", -100)
+                yt = y_true.detach()
+                if yt.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+                    active: Optional[torch.Tensor] = None
+                    if yt.ndim == 1 and yt.shape[0] == batch_size:
+                        active = (yt != ignore_index).to(device=device, dtype=dtype).unsqueeze(1).expand(
+                            batch_size, n_positions
+                        )
+                    elif yt.shape[0] == batch_size and yt.numel() == batch_size * n_positions:
+                        active = (yt != ignore_index).to(device=device, dtype=dtype).reshape(batch_size, n_positions)
+                    if active is not None:
+                        pos_w = active if pos_w is None else (pos_w * active)
+
+            return pos_w
+
+        import tensorflow as tf
+
+        pos_w_tf: Optional[tf.Tensor] = None
+        if sample_weight is not None:
+            sw = tf.cast(sample_weight, dtype)
+            sw_shape = tf.shape(sw)
+            sw_rank = sw.shape.rank
+            if sw_rank == 1:
+                pos_w_tf = tf.broadcast_to(tf.expand_dims(sw, axis=1), (batch_size, n_positions))
+            elif sw_rank is not None and int(tf.size(sw).numpy()) == batch_size * n_positions:
+                pos_w_tf = tf.reshape(sw, (batch_size, n_positions))
+            elif n_positions == 1 and int(sw_shape[0].numpy()) == batch_size:
+                pos_w_tf = tf.reduce_mean(tf.reshape(sw, (batch_size, -1)), axis=1, keepdims=True)
+        return pos_w_tf
+
+    def _compute_true_fisher_loss_pytorch(
+        self,
+        predictions: Any,
+        y_true: Any,
+        sample_weight: Optional[Any],
+        loss_function: LossFunction,
+    ) -> Any:
+        """Sample targets from the modeled distribution and return weighted NLL scalar (PyTorch)."""
+        import torch  # pylint: disable=import-outside-toplevel
+        from torch import nn  # pylint: disable=import-outside-toplevel
+        import torch.nn.functional as F  # pylint: disable=import-outside-toplevel
+
+        detached_preds = predictions.detach()
+
+        if isinstance(loss_function, nn.MSELoss):
+            sampled = detached_preds + torch.randn_like(detached_preds)
+            # Unit-variance Gaussian negative log-likelihood: 0.5 * (f - y)^2
+            per_elem_nll = 0.5 * (predictions - sampled) ** 2
+        elif isinstance(loss_function, nn.CrossEntropyLoss):
+            if detached_preds.ndim < 2:
+                raise ValueError(
+                    "CrossEntropyLoss expects predictions with at least 2 dims, "
+                    f"got shape {tuple(detached_preds.shape)}."
+                )
+            logits = detached_preds.movedim(1, -1)
+            n_classes = logits.shape[-1]
+            sampled_flat = torch.distributions.Categorical(logits=logits.reshape(-1, n_classes)).sample()
+            sampled = sampled_flat.reshape(logits.shape[:-1]).to(dtype=torch.long)
+            per_elem_nll = F.cross_entropy(predictions, sampled, reduction="none")
+            ignore_index = getattr(loss_function, "ignore_index", -100)
+            if (
+                y_true is not None
+                and y_true.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+            ):
+                if y_true.shape == per_elem_nll.shape:
+                    mask = (y_true.to(device=per_elem_nll.device) != ignore_index).to(dtype=per_elem_nll.dtype)
+                    per_elem_nll = per_elem_nll * mask
+        elif isinstance(loss_function, nn.BCEWithLogitsLoss):
+            probs = torch.sigmoid(detached_preds)
+            sampled = torch.bernoulli(probs).to(dtype=detached_preds.dtype)
+            per_elem_nll = F.binary_cross_entropy_with_logits(predictions, sampled, reduction="none")
+        elif isinstance(loss_function, nn.BCELoss):
+            probs = torch.clamp(detached_preds, min=1e-7, max=1.0 - 1e-7)
+            sampled = torch.bernoulli(probs).to(dtype=detached_preds.dtype)
+            safe_preds = torch.clamp(predictions, min=1e-7, max=1.0 - 1e-7)
+            per_elem_nll = F.binary_cross_entropy(safe_preds, sampled, reduction="none")
+        else:
+            self._validate_true_fisher_loss(loss_function)
+            raise AssertionError("Unreachable true Fisher loss branch.")
+
+        if sample_weight is not None:
+            w = self._broadcast_weights_to_loss_pytorch(per_elem_nll, sample_weight.detach())
+            if bool(torch.any(w < 0)):
+                raise ValueError("sample_weight must be non-negative when fisher_type='true'.")
+            # Scaling the score by sqrt(w) makes E[g g^T] linear in w (and 0 where w == 0).
+            per_elem_nll = per_elem_nll * torch.sqrt(w)
+
+        return per_elem_nll.sum()
+
+    def _compute_true_fisher_loss_tensorflow(
+        self,
+        predictions: Any,
+        y_true: Any,
+        sample_weight: Optional[Any],
+        loss_function: LossFunction,
+    ) -> Any:
+        """Sample targets from the modeled distribution and return weighted NLL scalar (TensorFlow)."""
+        import tensorflow as tf
+
+        _ = y_true
+        detached_preds = tf.stop_gradient(predictions)
+
+        if isinstance(loss_function, tf.keras.losses.MeanSquaredError):
+            noise = tf.random.normal(tf.shape(detached_preds), dtype=detached_preds.dtype)
+            sampled = detached_preds + noise
+            # Unit-variance Gaussian negative log-likelihood: 0.5 * (f - y)^2
+            per_elem_nll = 0.5 * tf.square(predictions - sampled)
+        elif isinstance(
+            loss_function,
+            (tf.keras.losses.CategoricalCrossentropy, tf.keras.losses.SparseCategoricalCrossentropy),
+        ):
+            from_logits = bool(_keras_loss_option(loss_function, "from_logits", False))
+            n_classes = tf.shape(detached_preds)[-1]
+            pred_prefix_shape = tf.shape(detached_preds)[:-1]
+            if from_logits:
+                logits_flat = tf.reshape(detached_preds, (-1, n_classes))
+                sampled_flat = tf.squeeze(tf.random.categorical(logits_flat, 1), axis=-1)
+                sampled_idx = tf.reshape(sampled_flat, pred_prefix_shape)
+                per_elem_nll = tf.nn.sparse_softmax_cross_entropy_with_logits(
+                    labels=tf.cast(sampled_idx, tf.int32),
+                    logits=predictions,
+                )
+            else:
+                probs = detached_preds / tf.maximum(
+                    tf.reduce_sum(detached_preds, axis=-1, keepdims=True),
+                    tf.cast(1e-12, detached_preds.dtype),
+                )
+                probs = tf.clip_by_value(probs, tf.cast(1e-12, probs.dtype), tf.cast(1.0, probs.dtype))
+                probs_flat = tf.reshape(probs, (-1, n_classes))
+                sampled_flat = tf.squeeze(tf.random.categorical(tf.math.log(probs_flat), 1), axis=-1)
+                sampled_idx = tf.reshape(sampled_flat, pred_prefix_shape)
+                sampled_oh = tf.one_hot(tf.cast(sampled_idx, tf.int32), depth=n_classes, dtype=predictions.dtype)
+                clipped_preds = tf.clip_by_value(
+                    predictions,
+                    tf.cast(1e-7, predictions.dtype),
+                    tf.cast(1.0 - 1e-7, predictions.dtype),
+                )
+                per_elem_nll = -tf.reduce_sum(sampled_oh * tf.math.log(clipped_preds), axis=-1)
+            ignore_class = _keras_loss_option(loss_function, "ignore_class", None)
+            if ignore_class is not None and y_true is not None and y_true.dtype.is_integer:
+                if y_true.shape.rank == per_elem_nll.shape.rank:
+                    mask = tf.cast(tf.not_equal(y_true, tf.cast(ignore_class, y_true.dtype)), per_elem_nll.dtype)
+                    per_elem_nll = per_elem_nll * mask
+        elif isinstance(loss_function, tf.keras.losses.BinaryCrossentropy):
+            from_logits = bool(_keras_loss_option(loss_function, "from_logits", False))
+            if from_logits:
+                probs = tf.math.sigmoid(detached_preds)
+                uniforms = tf.random.uniform(tf.shape(probs), dtype=probs.dtype)
+                sampled = tf.cast(uniforms < probs, predictions.dtype)
+                per_elem_nll = tf.nn.sigmoid_cross_entropy_with_logits(labels=sampled, logits=predictions)
+            else:
+                probs = tf.clip_by_value(
+                    detached_preds,
+                    tf.cast(1e-7, detached_preds.dtype),
+                    tf.cast(1.0 - 1e-7, detached_preds.dtype),
+                )
+                uniforms = tf.random.uniform(tf.shape(probs), dtype=probs.dtype)
+                sampled = tf.cast(uniforms < probs, predictions.dtype)
+                safe_preds = tf.clip_by_value(
+                    predictions,
+                    tf.cast(1e-7, predictions.dtype),
+                    tf.cast(1.0 - 1e-7, predictions.dtype),
+                )
+                one_t = tf.cast(1.0, predictions.dtype)
+                per_elem_nll = -(
+                    sampled * tf.math.log(safe_preds)
+                    + (one_t - sampled) * tf.math.log(one_t - safe_preds)
+                )
+        else:
+            self._validate_true_fisher_loss(loss_function)
+            raise AssertionError("Unreachable true Fisher loss branch.")
+
+        if sample_weight is not None:
+            w = self._broadcast_weights_to_loss_tensorflow(per_elem_nll, sample_weight)
+            if bool(tf.reduce_any(w < 0).numpy()):
+                raise ValueError("sample_weight must be non-negative when fisher_type='true'.")
+            per_elem_nll = per_elem_nll * tf.sqrt(w)
+
+        return tf.reduce_sum(per_elem_nll)
+
+    # ------------------------------------------------------------------
+    # Invocation capture (PyTorch & TensorFlow)
+    # ------------------------------------------------------------------
+
+    def _capture_batch_invocations(
+        self,
+        model_inp: Tensor,
+        y_true: Tensor,
+        sample_weight: Optional[Tensor],
+        layer_infos: List[LayerInfo],
+    ) -> Dict[int, List[Tuple[Tensor, Tensor]]]:
+        """Run forward + backward and return paired ``(activation, preact_grad)`` per invocation."""
+        if self.backend.framework.value == "pytorch":
+            return self._capture_batch_invocations_pytorch(
+                model_inp, y_true, sample_weight, layer_infos
+            )
+        return self._capture_batch_invocations_tensorflow(
+            model_inp, y_true, sample_weight, layer_infos
+        )
+
+    def _capture_batch_invocations_pytorch(
+        self,
+        model_inp: Any,
+        y_true: Any,
+        sample_weight: Optional[Any],
+        layer_infos: List[LayerInfo],
+    ) -> Dict[int, List[Tuple[Any, Any]]]:
+        """Capture paired detached ``(a, delta)`` per call using per-output tensor hooks."""
+        backend = self.backend
+        model = self.model
+        captured: Dict[int, List[List[Any]]] = {info.layer_idx: [] for info in layer_infos}
+        handles = []
+
+        for info in layer_infos:
+            idx = info.layer_idx
+
+            def _fwd_hook(layer, inp, out, _idx=idx):
+                _ = layer
+                a = inp[0] if isinstance(inp, tuple) else inp
+                a_detached = a.detach()
+                if self.offload_activations_to_cpu:
+                    a_detached = backend.to_cpu(a_detached)
+                entry: List[Any] = [a_detached, None]
+                captured[_idx].append(entry)
+
+                out_tensor = out[0] if isinstance(out, tuple) else out
+                if out_tensor.requires_grad:
+                    def _make_grad_hook(target_entry: List[Any]) -> Callable[[Any], None]:
+                        def _tensor_grad_hook(grad: Any) -> None:
+                            g_detached = grad.detach()
+                            if self.offload_activations_to_cpu:
+                                g_detached = backend.to_cpu(g_detached)
+                            target_entry[1] = g_detached
+                        return _tensor_grad_hook
+
+                    out_tensor.register_hook(_make_grad_hook(entry))
+
+            handles.append(info.layer.register_forward_hook(_fwd_hook))
+
+        try:
+            predictions = model.model(model_inp)
+            if self.fisher_type == "true":
+                total_loss = self._compute_true_fisher_loss_pytorch(
+                    predictions, y_true, sample_weight, model.loss_function
+                )
+            else:
+                loss = model.loss_function(predictions, y_true)
+                if sample_weight is not None:
+                    w = self._broadcast_weights_to_loss_pytorch(loss, sample_weight)
+                    loss = loss * w
+                loss_ps: Any = backend.ensure_per_sample_loss(loss)
+                total_loss = loss_ps.sum()
+
+            total_loss.backward()
+            cast(Any, model.model).zero_grad(set_to_none=True)
+        finally:
+            for h in handles:
+                h.remove()
+
+        paired: Dict[int, List[Tuple[Any, Any]]] = {}
+        for idx, entries in captured.items():
+            complete = [(a, g) for a, g in entries if g is not None]
+            if complete:
+                paired[idx] = complete
+        return paired
+
+    def _keras_preactivation(self, layer: Any, x: Any) -> Any:
+        """Compute the exact affine preactivation for a supported Keras Dense/Conv2D layer."""
+        import tensorflow as tf
+
+        if isinstance(layer, tf.keras.layers.Dense):
+            kernel = tf.cast(layer.kernel, x.dtype) if x.dtype != layer.kernel.dtype else layer.kernel
+            preact = tf.linalg.matmul(x, kernel)
+            if getattr(layer, "use_bias", False) and layer.bias is not None:
+                bias = tf.cast(layer.bias, preact.dtype) if preact.dtype != layer.bias.dtype else layer.bias
+                preact = preact + bias
+            return preact
+
+        if isinstance(layer, tf.keras.layers.Conv2D):
+            kernel = tf.cast(layer.kernel, x.dtype) if x.dtype != layer.kernel.dtype else layer.kernel
+            preact = tf.nn.convolution(
+                x,
+                kernel,
+                strides=list(layer.strides),
+                padding=layer.padding.upper(),
+                dilations=list(layer.dilation_rate),
+                data_format="NHWC",
+            )
+            if getattr(layer, "use_bias", False) and layer.bias is not None:
+                bias = tf.cast(layer.bias, preact.dtype) if preact.dtype != layer.bias.dtype else layer.bias
+                preact = tf.nn.bias_add(preact, bias, data_format="NHWC")
+            return preact
+
+        raise ValueError(f"Cannot compute explicit preactivation for layer type {type(layer).__name__}.")
+
+    def _capture_batch_invocations_tensorflow(
+        self,
+        model_inp: Any,
+        y_true: Any,
+        sample_weight: Optional[Any],
+        layer_infos: List[LayerInfo],
+    ) -> Dict[int, List[Tuple[Any, Any]]]:
+        """Capture paired ``(a, preact_grad)`` per call using a single GradientTape sweep."""
+        import tensorflow as tf
+
+        backend = self.backend
+        model = self.model
+        original_calls: Dict[int, Tuple[bool, Callable]] = {}
+        recorded_records: List[Tuple[int, Any, Any]] = []
+
+        try:
+            with tf.GradientTape() as tape:
+                for info in layer_infos:
+                    idx = info.layer_idx
+                    layer = info.layer
+                    had_instance_call = "call" in getattr(layer, "__dict__", {})
+                    orig_call = layer.call
+                    original_calls[idx] = (had_instance_call, orig_call)
+                    has_inline_act = _keras_has_nonlinear_activation(layer)
+
+                    def _wrapped_call(
+                        *args,
+                        _idx=idx,
+                        _layer=layer,
+                        _orig=orig_call,
+                        _has_inline_act=has_inline_act,
+                        _tape=tape,
+                        **kwargs,
+                    ):
+                        x = args[0] if args else kwargs.get("inputs")
+                        if _has_inline_act:
+                            preact = self._keras_preactivation(_layer, x)
+                            _tape.watch(preact)
+                            out = _layer.activation(preact)
+                        else:
+                            preact = _orig(*args, **kwargs)
+                            _tape.watch(preact)
+                            out = preact
+
+                        a_store = backend.to_cpu(x) if self.offload_activations_to_cpu else x
+                        recorded_records.append((_idx, a_store, preact))
+                        return out
+
+                    layer.call = _wrapped_call
+
+                predictions = model.model(model_inp, training=False)
+
+                if self.fisher_type == "true":
+                    total_loss = self._compute_true_fisher_loss_tensorflow(
+                        predictions, y_true, sample_weight, model.loss_function
+                    )
+                else:
+                    if sample_weight is not None:
+                        loss = model.loss_function(y_true, predictions, sample_weight)
+                    else:
+                        loss = model.loss_function(y_true, predictions)
+                    loss = backend.ensure_per_sample_loss(loss)
+                    total_loss = tf.reduce_sum(loss)
+
+            if not recorded_records:
+                return {}
+
+            preacts = [rec[2] for rec in recorded_records]
+            grads = tape.gradient(total_loss, preacts)
+        finally:
+            for info in layer_infos:
+                idx = info.layer_idx
+                if idx in original_calls:
+                    had_instance_call, orig_call = original_calls[idx]
+                    if had_instance_call:
+                        info.layer.call = orig_call
+                    elif "call" in getattr(info.layer, "__dict__", {}):
+                        delattr(info.layer, "call")
+
+        paired: Dict[int, List[Tuple[Any, Any]]] = {}
+        for (idx, a_store, _preact), g in zip(recorded_records, grads):
+            if g is None:
+                continue
+            g_store = backend.to_cpu(g) if self.offload_activations_to_cpu else g
+            paired.setdefault(idx, []).append((a_store, g_store))
+        return paired
+
+    # ------------------------------------------------------------------
+    # Per-invocation 3-D (B, T, D) formatting
+    # ------------------------------------------------------------------
+
+    def _prepare_invocation_3d(
+        self,
+        info: LayerInfo,
+        activation: Tensor,
+        grad_output: Tensor,
+    ) -> Tuple[Tensor, Tensor]:
+        """Format one invocation as ``(a_3d, g_3d)`` of shapes ``(B, T, n_in_eff)`` and ``(B, T, n_out)``."""
+        backend = self.backend
+        if backend.is_conv2d_layer(info.layer):
+            return self._prepare_conv2d_3d(info, activation, grad_output)
+
+        a = activation
+        g = grad_output
+        if backend.tensor_ndim(a) < 2:
+            a = backend.expand_dims(a, axis=0)
+        if backend.tensor_ndim(g) < 2:
+            g = backend.expand_dims(g, axis=0)
+
+        a_shape = backend.tensor_shape(a)
+        g_shape = backend.tensor_shape(g)
+        if int(a_shape[-1]) != info.n_in:
+            raise ValueError(
+                f"Activation feature dimension mismatch for layer '{info.layer_name}': "
+                f"expected {info.n_in}, got {int(a_shape[-1])}."
+            )
+        if int(g_shape[-1]) != info.n_out:
+            raise ValueError(
+                f"Gradient feature dimension mismatch for layer '{info.layer_name}': "
+                f"expected {info.n_out}, got {int(g_shape[-1])}."
+            )
+
+        batch_size = _to_int(backend.get_batch_size(a))
+        g_batch_size = _to_int(backend.get_batch_size(g))
+        if batch_size != g_batch_size:
+            raise ValueError(
+                f"Activation/gradient batch size mismatch for layer '{info.layer_name}': "
+                f"{batch_size} vs {g_batch_size}."
+            )
+
+        a_3d = backend.reshape(a, (batch_size, -1, info.n_in))
+        g_3d = backend.reshape(g, (batch_size, -1, info.n_out))
+        if int(backend.tensor_shape(a_3d)[1]) != int(backend.tensor_shape(g_3d)[1]):
+            raise ValueError(
+                f"Activation/gradient position count mismatch for layer '{info.layer_name}': "
+                f"{int(backend.tensor_shape(a_3d)[1])} vs {int(backend.tensor_shape(g_3d)[1])}."
+            )
+
+        if info.has_bias:
+            ones = backend.ones_like(a_3d[:, :, :1])
+            a_3d = backend.concat([a_3d, ones], axis=2)
+
+        return a_3d, g_3d
+
+    def _prepare_conv2d_3d(
+        self,
+        info: LayerInfo,
+        activation: Tensor,
+        grad_output: Tensor,
+    ) -> Tuple[Tensor, Tensor]:
+        """Unfold Conv2d activations and align gradients as ``(B, L, n_in_eff)`` and ``(B, L, C_out)``."""
+        if self.backend.framework.value == "pytorch":
+            return self._prepare_conv2d_3d_pytorch(info, activation, grad_output)
+        return self._prepare_conv2d_3d_tensorflow(info, activation, grad_output)
+
+    def _prepare_conv2d_3d_pytorch(
+        self,
+        info: LayerInfo,
+        activation: Any,
+        grad_output: Any,
+    ) -> Tuple[Any, Any]:
+        """PyTorch Conv2d unfolding preserving separate ``(B, L)`` axes."""
+        import torch
+        import torch.nn.functional as F
+
+        layer = info.layer
+        padding = layer.padding
+        if isinstance(padding, str):
+            if padding == "valid":
+                unfold_padding: Tuple[int, int] = (0, 0)
+            elif padding == "same":
+                activation = F.pad(
+                    activation,
+                    layer._reversed_padding_repeated_twice,  # pylint: disable=protected-access
+                )
+                unfold_padding = (0, 0)
+            else:
+                raise ValueError(f"Unsupported PyTorch Conv2d padding={padding!r}.")
+        elif isinstance(padding, int):
+            unfold_padding = (padding, padding)
+        else:
+            unfold_padding = (int(padding[0]), int(padding[1]))
+
+        a_unfold = F.unfold(
+            activation,
+            kernel_size=layer.kernel_size,
+            stride=layer.stride,
+            padding=unfold_padding,
+            dilation=layer.dilation,
+        )
+        # (B, C_in*kH*kW, L) -> (B, L, C_in*kH*kW)
+        a_3d = a_unfold.permute(0, 2, 1).contiguous()
+        b, n_loc, _ = a_3d.shape
+
+        if info.has_bias:
+            ones = torch.ones((b, n_loc, 1), device=a_3d.device, dtype=a_3d.dtype)
+            a_3d = torch.cat([a_3d, ones], dim=2)
+
+        # (B, C_out, H', W') -> (B, L, C_out)
+        g_3d = grad_output.permute(0, 2, 3, 1).reshape(b, -1, info.n_out)
+        if int(g_3d.shape[1]) != int(n_loc):
+            raise ValueError(
+                f"Conv2d patch/gradient spatial mismatch for layer '{info.layer_name}': "
+                f"{int(n_loc)} vs {int(g_3d.shape[1])}."
+            )
+        return a_3d, g_3d
+
+    def _prepare_conv2d_3d_tensorflow(
+        self,
+        info: LayerInfo,
+        activation: Any,
+        grad_output: Any,
+    ) -> Tuple[Any, Any]:
+        """TensorFlow Conv2D unfolding preserving separate ``(B, L)`` axes."""
+        import tensorflow as tf
+
+        layer = info.layer
+        kernel_size = layer.kernel_size
+        strides = layer.strides
+        dilation_rate = getattr(layer, "dilation_rate", (1, 1))
+        padding = layer.padding.upper()
+
+        a_patches = tf.image.extract_patches(
+            activation,
+            sizes=[1, int(kernel_size[0]), int(kernel_size[1]), 1],
+            strides=[1, int(strides[0]), int(strides[1]), 1],
+            rates=[1, int(dilation_rate[0]), int(dilation_rate[1]), 1],
+            padding=padding,
+        )
+        shape = tf.shape(a_patches)
+        b = shape[0]
+        n_loc = shape[1] * shape[2]
+        patch_dim = shape[3]
+
+        a_3d = tf.reshape(a_patches, (b, n_loc, patch_dim))
+        if info.has_bias:
+            ones = tf.ones((b, n_loc, 1), dtype=a_3d.dtype)
+            a_3d = tf.concat([a_3d, ones], axis=2)
+
+        g_3d = tf.reshape(grad_output, (b, -1, info.n_out))
+        if _to_int(tf.shape(g_3d)[1]) != _to_int(n_loc):
+            raise ValueError(
+                f"Conv2D patch/gradient spatial mismatch for layer '{info.layer_name}': "
+                f"{_to_int(n_loc)} vs {_to_int(tf.shape(g_3d)[1])}."
+            )
+        return a_3d, g_3d
 
     # ------------------------------------------------------------------
     # Factor computation
     # ------------------------------------------------------------------
 
     def _compute_factors(self, train_dataset: DatasetLike) -> None:
-        """Estimate A and G from *train_dataset* using hooks."""
+        """Estimate A and G from *train_dataset*."""
         for layer_partition in self._iter_layer_partitions():
             self._compute_factors_for_layer_partition(train_dataset, layer_partition)
 
@@ -817,57 +1826,27 @@ class KroneckerFactors:
         model = self.model
         device_reference = self._get_device_reference_tensor()
 
-        def _to_int(value: Any) -> int:
-            """Convert backend scalar values to Python int."""
-            try:
-                return int(value)
-            except TypeError:
-                return int(value.numpy())
-
-        # Storage for running sums
         a_sums: Dict[int, Tensor] = {}
         g_sums: Dict[int, Tensor] = {}
-        n_rows_per_layer: Dict[int, int] = {}
+        a_weights_per_layer: Dict[int, float] = {}
+        n_examples_per_layer: Dict[int, int] = {}
 
-        # --- Register hooks -----------------------------------------------
-        handles = []
-        activations: Dict[int, Tensor] = {}
-        grad_outputs: Dict[int, Tensor] = {}
-
-        for info in layer_infos:
-            idx = info.layer_idx
-
-            def _fwd_hook(layer, inp, out, _idx=idx):
-                # inp is a tuple; take the first element (the actual input tensor)
-                a = inp if not isinstance(inp, tuple) else inp[0]
-                if self.offload_activations_to_cpu:
-                    a = backend.to_cpu(a)
-                activations[_idx] = a
-
-            def _bwd_hook(layer, grad_inp, grad_out, _idx=idx):
-                g = grad_out if not isinstance(grad_out, tuple) else grad_out[0]
-                if self.offload_activations_to_cpu:
-                    g = backend.to_cpu(g)
-                grad_outputs[_idx] = g
-
-            handles.append(backend.register_forward_hook(info.layer, _fwd_hook))
-            handles.append(backend.register_backward_hook(info.layer, _bwd_hook))
-
-        # --- Iterate over dataset -----------------------------------------
         partition_batch_count = 0
         partition_idx = 0
         partition_paths: List[str] = []
         partition_dir: Optional[str] = None
         if self.accumulator_offload_mode == "disk":
-            partition_dir = self._make_accumulator_partition_dir("kfac_accumulators")
+            partition_dir = make_partition_dir("kfac_accumulators", base_dir=self.accumulator_offload_dir)
 
         def _flush_partition_to_checkpoint() -> None:
-            nonlocal a_sums, g_sums, n_rows_per_layer, partition_idx
+            nonlocal a_sums, g_sums, a_weights_per_layer, n_examples_per_layer, partition_idx
             if not a_sums:
                 return
 
             if self.accumulator_offload_mode == "memory":
-                self._checkpoint_factor_accumulators(a_sums, g_sums, n_rows_per_layer)
+                self._checkpoint_factor_accumulators(
+                    a_sums, g_sums, a_weights_per_layer, n_examples_per_layer
+                )
                 return
 
             if self.accumulator_offload_mode != "disk":
@@ -876,11 +1855,20 @@ class KroneckerFactors:
             if partition_dir is None:
                 raise RuntimeError("partition_dir is required for disk accumulator offload mode.")
 
-            partition_path = self._write_accumulator_partition_to_disk(
+            a_weight_tensors = {
+                idx: backend.convert_to_tensor(np.asarray([val], dtype=np.float64))
+                for idx, val in a_weights_per_layer.items()
+            }
+            partition_path = write_tensor_partition_to_disk(
+                backend=backend,
                 partition_dir=partition_dir,
                 partition_idx=partition_idx,
-                tensors={"a_sums": a_sums, "g_sums": g_sums},
-                n_rows_per_layer=n_rows_per_layer,
+                tensors={
+                    "a_sums": a_sums,
+                    "g_sums": g_sums,
+                    "a_weights": a_weight_tensors,
+                },
+                n_rows_per_layer=n_examples_per_layer,
             )
             partition_idx += 1
             partition_paths.append(partition_path)
@@ -892,68 +1880,99 @@ class KroneckerFactors:
 
             a_sums = {}
             g_sums = {}
-            n_rows_per_layer = {}
+            a_weights_per_layer = {}
+            n_examples_per_layer = {}
 
         try:
-            try:
-                for batch in train_dataset:
-                    if isinstance(batch, (list, tuple)):
-                        batch_tuple = tuple(batch)
-                    else:
-                        batch_tuple = (batch,)
+            for batch in train_dataset:
+                batch_tuple = tuple(batch) if isinstance(batch, (list, tuple)) else (batch,)
+                model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
 
-                    # Use model's preprocessing
-                    model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
+                invocations = self._capture_batch_invocations(
+                    model_inp, y_true, sample_weight, layer_infos
+                )
 
-                    # Forward pass
-                    activations.clear()
-                    grad_outputs.clear()
-
-                    # We need gradients w.r.t. outputs to trigger backward hooks.
-                    # Compute the per-sample loss and backprop.
-                    self._forward_backward(model, model_inp, y_true, sample_weight,
-                                           activations, grad_outputs, layer_infos=layer_infos)
-
-                    # Accumulate factors
+                with _no_grad_context(backend):
                     for info in layer_infos:
                         idx = info.layer_idx
-                        if idx not in activations or idx not in grad_outputs:
+                        if idx not in invocations:
                             continue
 
-                        a = activations[idx]
-                        g = grad_outputs[idx]
+                        batch_a_sum: Optional[Tensor] = None
+                        batch_g_sum: Optional[Tensor] = None
+                        batch_a_weight = 0.0
+                        batch_examples: Optional[int] = None
 
-                        if self.offload_activations_to_cpu:
-                            a = backend.to_device(a, reference=device_reference)
-                            g = backend.to_device(g, reference=device_reference)
+                        for a_raw, g_raw in invocations[idx]:
+                            if self.offload_activations_to_cpu:
+                                a = backend.to_device(a_raw, reference=device_reference)
+                                g = backend.to_device(g_raw, reference=device_reference)
+                            else:
+                                a = a_raw
+                                g = g_raw
+                            a = _detach_tensor(backend, a)
+                            g = _detach_tensor(backend, g)
 
-                        a_mat, g_mat = self._prepare_activation_gradient(info, a, g)
+                            a_3d, g_3d = self._prepare_invocation_3d(info, a, g)
+                            b_sz = _to_int(backend.get_batch_size(a_3d))
+                            n_pos = int(backend.tensor_shape(a_3d)[1])
+                            if batch_examples is None:
+                                batch_examples = b_sz
 
-                        a_rows = _to_int(backend.get_batch_size(a_mat))
-                        g_rows = _to_int(backend.get_batch_size(g_mat))
-                        if a_rows != g_rows:
-                            raise ValueError(
-                                f"Activation/gradient row mismatch for layer {idx}: "
-                                f"{a_rows} vs {g_rows}."
+                            pos_w = self._build_position_weights_for_invocation(
+                                batch_size=b_sz,
+                                n_positions=n_pos,
+                                sample_weight=sample_weight,
+                                y_true=y_true,
+                                loss_function=model.loss_function,
+                                reference_tensor=a_3d,
                             )
 
-                        n_rows_per_layer[idx] = n_rows_per_layer.get(idx, 0) + a_rows
+                            a_flat = backend.reshape(a_3d, (b_sz * n_pos, info.n_in_eff))
+                            g_flat = backend.reshape(g_3d, (b_sz * n_pos, info.n_out))
+
+                            if pos_w is not None:
+                                w_flat = backend.reshape(pos_w, (b_sz * n_pos, 1))
+                                zeros_w = backend.zeros_like(w_flat)
+                                if self.fisher_type == "true":
+                                    # Weight A linearly by w_flat (and zero out masked entries)
+                                    w_pos = backend.maximum(w_flat, zeros_w)
+                                    a_weighted = a_flat * backend.sqrt(w_pos)
+                                    inv_a_weight = float(np.asarray(backend.to_numpy(backend.reduce_sum(w_pos))))
+                                else:
+                                    # Empirical Fisher: exclude masked positions (w == 0) from A and count
+                                    active_mask = backend.cast(w_flat > zeros_w, backend.get_dtype(a_flat))
+                                    a_weighted = a_flat * active_mask
+                                    g_flat = g_flat * active_mask
+                                    inv_a_weight = float(np.asarray(backend.to_numpy(backend.reduce_sum(active_mask))))
+                            else:
+                                a_weighted = a_flat
+                                inv_a_weight = float(b_sz * n_pos)
+
+                            a_cov = backend.matmul(backend.transpose(a_weighted), a_weighted)
+                            g_cov = backend.matmul(backend.transpose(g_flat), g_flat)
+
+                            batch_a_sum = a_cov if batch_a_sum is None else (batch_a_sum + a_cov)
+                            batch_g_sum = g_cov if batch_g_sum is None else (batch_g_sum + g_cov)
+                            batch_a_weight += inv_a_weight
+
+                        if batch_a_sum is None or batch_g_sum is None or batch_examples is None:
+                            continue
+
+                        a_weights_per_layer[idx] = a_weights_per_layer.get(idx, 0.0) + batch_a_weight
+                        n_examples_per_layer[idx] = n_examples_per_layer.get(idx, 0) + batch_examples
 
                         if idx not in a_sums:
-                            a_sums[idx] = backend.matmul(backend.transpose(a_mat), a_mat)
-                            g_sums[idx] = backend.matmul(backend.transpose(g_mat), g_mat)
+                            a_sums[idx] = batch_a_sum
+                            g_sums[idx] = batch_g_sum
                         else:
-                            a_sums[idx] = a_sums[idx] + backend.matmul(backend.transpose(a_mat), a_mat)
-                            g_sums[idx] = g_sums[idx] + backend.matmul(backend.transpose(g_mat), g_mat)
+                            a_sums[idx] = a_sums[idx] + batch_a_sum
+                            g_sums[idx] = g_sums[idx] + batch_g_sum
 
-                    partition_batch_count += 1
-                    if self.data_partition_size is not None and partition_batch_count >= self.data_partition_size:
-                        _flush_partition_to_checkpoint()
-                        partition_batch_count = 0
-            finally:
-                # --- Cleanup hooks --------------------------------------------
-                for h in handles:
-                    backend.remove_hook(h)
+                partition_batch_count += 1
+                if self.data_partition_size is not None and partition_batch_count >= self.data_partition_size:
+                    _flush_partition_to_checkpoint()
+                    partition_batch_count = 0
 
             if self.data_partition_size is not None and partition_batch_count > 0:
                 _flush_partition_to_checkpoint()
@@ -961,417 +1980,48 @@ class KroneckerFactors:
             if self.accumulator_offload_mode == "disk":
                 _flush_partition_to_checkpoint()
 
-            if self.accumulator_offload_mode == "disk":
-                merged_tensors, merged_rows = self._merge_accumulator_partitions_from_disk(
-                    partition_paths,
-                    tensor_names=("a_sums", "g_sums"),
-                )
-
-                for info in layer_infos:
-                    idx = info.layer_idx
-                    if idx not in merged_tensors["a_sums"]:
-                        continue
-
-                    n_rows = merged_rows.get(idx, 0)
-                    if n_rows <= 0:
-                        continue
-
-                    scale = float(n_rows)
-                    a_factor = merged_tensors["a_sums"][idx] / scale
-                    g_factor = merged_tensors["g_sums"][idx] / scale
-
-                    a_tensor = backend.to_device(backend.convert_to_tensor(a_factor), reference=device_reference)
-                    g_tensor = backend.to_device(backend.convert_to_tensor(g_factor), reference=device_reference)
-
-                    self.A[idx] = self._symmetrize_matrix(a_tensor)
-                    self.G[idx] = self._symmetrize_matrix(g_tensor)
-            else:
-                # --- Normalize and store ------------------------------------------
-                for info in layer_infos:
-                    idx = info.layer_idx
-                    if idx not in a_sums:
-                        continue
-
-                    n_rows = n_rows_per_layer.get(idx, 0)
-                    if n_rows <= 0:
-                        continue
-
-                    scale = float(n_rows)
-                    self.A[idx] = self._symmetrize_matrix(a_sums[idx] / scale)
-                    self.G[idx] = self._symmetrize_matrix(g_sums[idx] / scale)
-        finally:
-            self._cleanup_accumulator_partition_dir(partition_dir)
-
-    def _forward_backward(
-        self,
-        model: BaseInfluenceModel,
-        model_inp: Tensor,
-        y_true: Tensor,
-        sample_weight: Optional[Tensor],
-        activations: Dict[int, Tensor],
-        grad_outputs: Dict[int, Tensor],
-        layer_infos: Optional[List[LayerInfo]] = None,
-    ) -> None:
-        """Run forward + backward to populate hook-captured activations and gradients.
-
-        In PyTorch we can just do a normal forward/backward pass and the hooks
-        fire automatically.  In TensorFlow we need a GradientTape approach;
-        the forward hook wrapper on ``layer.call`` fires during the tape-traced
-        forward pass, and we manually invoke backward hooks with the per-layer
-        output gradients obtained from the tape.
-        """
-        backend = self.backend
-        active_layer_infos = self.layer_map.layers_info if layer_infos is None else layer_infos
-
-        if backend.framework.value == "pytorch":
-            self._forward_backward_pytorch(
-                model,
-                model_inp,
-                y_true,
-                sample_weight,
-                use_true_fisher=self.fisher_type == "true",
-            )
-        else:
-            self._forward_backward_tensorflow(
-                model,
-                model_inp,
-                y_true,
-                sample_weight,
-                grad_outputs,
-                active_layer_infos,
-                use_true_fisher=self.fisher_type == "true",
-            )
-
-    def _sample_true_fisher_targets_pytorch(
-        self,
-        predictions: Any,
-        y_true: Any,
-        loss_function: LossFunction,
-    ) -> Any:
-        """Sample labels from the model predictive distribution (PyTorch)."""
-        import torch
-        import torch.nn as nn
-
-        detached_predictions = predictions.detach()
-
-        if isinstance(loss_function, nn.MSELoss):
-            noise = torch.randn_like(detached_predictions)
-            return detached_predictions + noise
-
-        if isinstance(loss_function, nn.CrossEntropyLoss):
-            logits = detached_predictions.movedim(1, -1)
-            n_classes = logits.shape[-1]
-            logits_flat = logits.reshape(-1, n_classes)
-            sampled_flat = torch.distributions.Categorical(logits=logits_flat).sample()
-            sampled = sampled_flat.reshape(logits.shape[:-1])
-            return sampled.to(dtype=torch.long)
-
-        if isinstance(loss_function, nn.BCEWithLogitsLoss):
-            probs = torch.sigmoid(detached_predictions)
-            return torch.bernoulli(probs).to(dtype=detached_predictions.dtype)
-
-        if isinstance(loss_function, nn.BCELoss):
-            probs = torch.clamp(detached_predictions, min=1e-7, max=1.0 - 1e-7)
-            return torch.bernoulli(probs).to(dtype=detached_predictions.dtype)
-
-        self._warn_true_fisher_fallback(loss_function)
-        return y_true
-
-    def _sample_true_fisher_targets_tensorflow(
-        self,
-        predictions: Any,
-        y_true: Any,
-        loss_function: LossFunction,
-    ) -> Any:
-        """Sample labels from the model predictive distribution (TensorFlow)."""
-        import tensorflow as tf
-
-        detached_predictions = tf.stop_gradient(predictions)
-
-        if isinstance(loss_function, tf.keras.losses.MeanSquaredError):
-            noise = tf.random.normal(tf.shape(detached_predictions), dtype=detached_predictions.dtype)
-            return detached_predictions + noise
-
-        if isinstance(loss_function, tf.keras.losses.CategoricalCrossentropy):
-            probs = detached_predictions
-            if getattr(loss_function, "from_logits", False):
-                probs = tf.nn.softmax(probs, axis=-1)
-            probs = probs / tf.reduce_sum(probs, axis=-1, keepdims=True)
-            probs = tf.clip_by_value(probs, 1e-12, 1.0)
-            n_classes = tf.shape(probs)[-1]
-            probs_flat = tf.reshape(probs, (-1, n_classes))
-            sampled_flat = tf.random.categorical(tf.math.log(probs_flat), 1)
-            sampled_flat = tf.squeeze(sampled_flat, axis=-1)
-            sampled = tf.reshape(sampled_flat, tf.shape(probs)[:-1])
-            return tf.one_hot(tf.cast(sampled, tf.int32), depth=n_classes, dtype=detached_predictions.dtype)
-
-        if isinstance(loss_function, tf.keras.losses.SparseCategoricalCrossentropy):
-            probs = detached_predictions
-            if getattr(loss_function, "from_logits", False):
-                probs = tf.nn.softmax(probs, axis=-1)
-            probs = probs / tf.reduce_sum(probs, axis=-1, keepdims=True)
-            probs = tf.clip_by_value(probs, 1e-12, 1.0)
-            n_classes = tf.shape(probs)[-1]
-            probs_flat = tf.reshape(probs, (-1, n_classes))
-            sampled_flat = tf.random.categorical(tf.math.log(probs_flat), 1)
-            sampled_flat = tf.squeeze(sampled_flat, axis=-1)
-            sampled = tf.reshape(sampled_flat, tf.shape(probs)[:-1])
-            target_dtype = y_true.dtype if y_true is not None else tf.int64
-            return tf.cast(sampled, target_dtype)
-
-        if isinstance(loss_function, tf.keras.losses.BinaryCrossentropy):
-            probs = detached_predictions
-            if getattr(loss_function, "from_logits", False):
-                probs = tf.math.sigmoid(probs)
-            probs = tf.clip_by_value(probs, 1e-7, 1.0 - 1e-7)
-            uniforms = tf.random.uniform(tf.shape(probs), dtype=probs.dtype)
-            return tf.cast(uniforms < probs, detached_predictions.dtype)
-
-        self._warn_true_fisher_fallback(loss_function)
-        return y_true
-
-    def _forward_backward_pytorch(
-        self,
-        model: BaseInfluenceModel,
-        model_inp: Any,
-        y_true: Any,
-        sample_weight: Optional[Any],
-        use_true_fisher: bool = False,
-    ) -> None:
-        """PyTorch: standard forward + backward; hooks fire automatically."""
-        predictions = model.model(model_inp)
-        targets = y_true
-        if use_true_fisher:
-            targets = self._sample_true_fisher_targets_pytorch(predictions, y_true, model.loss_function)
-
-        loss = model.loss_function(predictions, targets)
-        if sample_weight is not None:
-            loss = loss * sample_weight
-        total_loss = loss.sum()
-        total_loss.backward()
-
-        # Zero grad after capture (we don't need optimizer updates)
-        model.model.zero_grad()
-
-    def _forward_backward_tensorflow(
-        self,
-        model: BaseInfluenceModel,
-        model_inp: Any,
-        y_true: Any,
-        sample_weight: Optional[Any],
-        grad_outputs: Dict[int, Any],
-        layer_infos: List[LayerInfo],
-        use_true_fisher: bool = False,
-    ) -> None:
-        """TensorFlow: use GradientTape + per-layer gradient for backward hooks.
-
-        Strategy
-        --------
-        1. Create a persistent ``GradientTape``.
-        2. Wrap each supported layer's ``call`` to both record intermediate
-           outputs and call ``tape.watch`` on them *immediately*, so the tape
-           traces operations downstream of each layer output.
-        3. Run the full forward pass and compute the loss inside the tape
-           context.
-        4. After the tape context, use the tape to obtain per-layer output
-           gradients and manually fire the backward hooks stored on each layer.
-        5. In ``finally``, restore the original ``call`` for every layer to
-           prevent stacking wrappers across batches.
-        """
-        import tensorflow as tf
-
-        # Collect intermediate outputs so we can compute per-layer gradients
-        layer_outputs: Dict[int, Any] = {}
-
-        # Save original calls — will be restored in `finally`.
-        original_calls: Dict[int, Callable] = {}
-
-        try:
-            with tf.GradientTape(persistent=True) as tape:
-                # Install wrappers *inside* the tape context so `tape` is
-                # available to the closure for `tape.watch`.
-                for info in layer_infos:
-                    idx = info.layer_idx
-                    _orig = info.layer.call
-                    original_calls[idx] = _orig
-
-                    def _record_and_watch(*a, _idx=idx, _orig_fn=_orig, _tape=tape, **kw):
-                        out = _orig_fn(*a, **kw)
-                        layer_outputs[_idx] = out
-                        _tape.watch(out)
-                        return out
-
-                    info.layer.call = _record_and_watch
-
-                # Forward pass — the wrapped ``call`` fires, populates
-                # *layer_outputs*, and calls ``tape.watch`` on each output.
-                # The forward hooks installed by the caller also fire and
-                # populate *activations*.
-                predictions = model.model(model_inp, training=False)
-
-                targets = y_true
-                if use_true_fisher:
-                    targets = self._sample_true_fisher_targets_tensorflow(
-                        predictions,
-                        y_true,
-                        model.loss_function,
+            with _no_grad_context(backend):
+                if self.accumulator_offload_mode == "disk":
+                    merged_tensors, merged_examples = merge_tensor_partitions_from_disk(
+                        partition_paths,
+                        tensor_names=("a_sums", "g_sums", "a_weights"),
                     )
 
-                loss = model.loss_function(targets, predictions)
-                if sample_weight is not None:
-                    loss = loss * sample_weight
-                batch_size = tf.shape(predictions)[0]
-                loss = tf.reshape(loss, (batch_size, -1))
-                loss = tf.reduce_mean(loss, axis=1)
-                total_loss = tf.reduce_sum(loss)
+                    for info in layer_infos:
+                        idx = info.layer_idx
+                        if idx not in merged_tensors["a_sums"]:
+                            continue
 
-            # Compute gradient of total_loss w.r.t. each layer output and
-            # manually invoke backward hooks.
-            for info in layer_infos:
-                idx = info.layer_idx
-                if idx not in layer_outputs:
-                    continue
-                try:
-                    g = tape.gradient(total_loss, layer_outputs[idx])
-                    if g is not None:
-                        grad_outputs[idx] = g
-                        # Fire backward hooks
-                        hooks = getattr(info.layer, '_kfac_backward_hooks', [])
-                        for hook in hooks:
-                            hook(info.layer, None, (g,))
-                except Exception:  # pylint: disable=broad-except
-                    pass
-            del tape
+                        n_examples = merged_examples.get(idx, 0)
+                        a_weight_total = float(
+                            np.asarray(merged_tensors["a_weights"][idx]).reshape(-1)[0]
+                        ) if idx in merged_tensors["a_weights"] else float(n_examples)
+                        if n_examples <= 0 or a_weight_total <= 0.0:
+                            continue
+
+                        a_factor = merged_tensors["a_sums"][idx] / a_weight_total
+                        g_factor = merged_tensors["g_sums"][idx] / float(n_examples)
+
+                        a_tensor = backend.to_device(backend.convert_to_tensor(a_factor), reference=device_reference)
+                        g_tensor = backend.to_device(backend.convert_to_tensor(g_factor), reference=device_reference)
+
+                        self.A[idx] = self._symmetrize_matrix(a_tensor)
+                        self.G[idx] = self._symmetrize_matrix(g_tensor)
+                else:
+                    for info in layer_infos:
+                        idx = info.layer_idx
+                        if idx not in a_sums:
+                            continue
+
+                        n_examples = n_examples_per_layer.get(idx, 0)
+                        a_weight_total = a_weights_per_layer.get(idx, 0.0)
+                        if n_examples <= 0 or a_weight_total <= 0.0:
+                            continue
+
+                        self.A[idx] = self._symmetrize_matrix(a_sums[idx] / a_weight_total)
+                        self.G[idx] = self._symmetrize_matrix(g_sums[idx] / float(n_examples))
         finally:
-            # Restore original calls to prevent stacking wrappers
-            for info in layer_infos:
-                idx = info.layer_idx
-                if idx in original_calls:
-                    info.layer.call = original_calls[idx]
-
-    def _prepare_activation_gradient(
-        self, info: LayerInfo, activation: Tensor, grad_output: Tensor
-    ) -> Tuple[Tensor, Tensor]:
-        """Reshape activation and gradient for factor accumulation.
-
-        For Linear/Dense layers:
-        - activation: ``(batch, n_in)`` -> append 1 column if bias -> ``(batch, n_in+bias)``
-        - grad_output: ``(batch, n_out)``
-
-        For Conv2d layers:
-        - activation: ``(batch, C_in, H, W)`` -> unfold -> ``(batch*H'*W', C_in*kH*kW+bias)``
-        - grad_output: ``(batch, C_out, H', W')`` -> ``(batch*H'*W', C_out)``
-
-        Returns ``(a_mat, g_mat)`` where rows correspond to samples.
-        """
-        backend = self.backend
-
-        if backend.is_conv2d_layer(info.layer):
-            return self._prepare_conv2d(info, activation, grad_output)
-
-        # Linear / Dense
-        a = activation
-        g = grad_output
-
-        # Ensure 2-D: (batch, features)
-        if backend.tensor_ndim(a) > 2:
-            shape = backend.tensor_shape(a)
-            a = backend.reshape(a, (shape[0], -1))
-
-        if backend.tensor_ndim(g) > 2:
-            shape = backend.tensor_shape(g)
-            g = backend.reshape(g, (shape[0], -1))
-        elif backend.tensor_ndim(g) == 1:
-            g = backend.expand_dims(g, axis=0)
-
-        if info.has_bias:
-            # Append column of ones for the bias term
-            ones = backend.ones_like(a[:, :1])
-            a = backend.concat([a, ones], axis=1)
-
-        return a, g
-
-    def _prepare_conv2d(
-        self, info: LayerInfo, activation: Tensor, grad_output: Tensor
-    ) -> Tuple[Tensor, Tensor]:
-        """Unfold Conv2d activations (im2col) and reshape gradients."""
-        backend = self.backend
-
-        # For PyTorch: activation is (B, C_in, H, W), grad_output is (B, C_out, H', W')
-        # For TF/Keras: activation is (B, H, W, C_in), grad_output is (B, H', W', C_out)
-        if backend.framework.value == "pytorch":
-            return self._prepare_conv2d_pytorch(info, activation, grad_output)
-        return self._prepare_conv2d_tensorflow(info, activation, grad_output)
-
-    def _prepare_conv2d_pytorch(
-        self, info: LayerInfo, activation: Any, grad_output: Any
-    ) -> Tuple[Any, Any]:
-        """PyTorch Conv2d unfolding."""
-        import torch
-        import torch.nn.functional as F
-
-        layer = info.layer
-        # Unfold using the layer's kernel_size, stride, padding, dilation
-        a_unfold = F.unfold(
-            activation,
-            kernel_size=layer.kernel_size,
-            stride=layer.stride,
-            padding=layer.padding if isinstance(layer.padding, tuple) else (layer.padding, layer.padding)
-                if isinstance(layer.padding, int) else (0, 0),
-            dilation=layer.dilation,
-        )
-        # a_unfold: (B, C_in*kH*kW, L) where L = H'*W'
-        # Transpose to (B, L, C_in*kH*kW)
-        a_unfold = a_unfold.permute(0, 2, 1)
-        b, l, cin_k = a_unfold.shape
-
-        if info.has_bias:
-            ones = torch.ones(b, l, 1, device=a_unfold.device, dtype=a_unfold.dtype)
-            a_unfold = torch.cat([a_unfold, ones], dim=2)
-
-        # Reshape to (B*L, cin_k+bias)
-        a_mat = a_unfold.reshape(b * l, -1)
-
-        # grad_output: (B, C_out, H', W') -> (B, H'*W', C_out) -> (B*L, C_out)
-        g = grad_output.permute(0, 2, 3, 1).reshape(b * l, -1)
-
-        return a_mat, g
-
-    def _prepare_conv2d_tensorflow(
-        self, info: LayerInfo, activation: Any, grad_output: Any
-    ) -> Tuple[Any, Any]:
-        """TensorFlow Conv2d unfolding via extract_patches."""
-        import tensorflow as tf
-
-        layer = info.layer
-        kernel_size = layer.kernel_size
-        strides = layer.strides
-        # Keras stores padding as string ('valid' or 'same')
-        padding = layer.padding.upper() if isinstance(layer.padding, str) else 'VALID'
-
-        # activation: (B, H, W, C_in)
-        # tf.image.extract_patches -> (B, H', W', kH*kW*C_in)
-        a_patches = tf.image.extract_patches(
-            activation,
-            sizes=[1, kernel_size[0], kernel_size[1], 1],
-            strides=[1, strides[0], strides[1], 1],
-            rates=[1, 1, 1, 1],
-            padding=padding,
-        )
-        shape = tf.shape(a_patches)
-        b, hp, wp, patch_dim = shape[0], shape[1], shape[2], shape[3]
-        l = hp * wp
-
-        a_mat = tf.reshape(a_patches, [b * l, patch_dim])
-        if info.has_bias:
-            ones = tf.ones([b * l, 1], dtype=a_mat.dtype)
-            a_mat = tf.concat([a_mat, ones], axis=1)
-
-        # grad_output: (B, H', W', C_out) -> (B*L, C_out)
-        g_shape = tf.shape(grad_output)
-        g = tf.reshape(grad_output, [b * l, g_shape[-1]])
-
-        return a_mat, g
+            cleanup_partition_dir(partition_dir, keep_artifacts=self.keep_accumulator_offload_artifacts)
 
 
 # ---------------------------------------------------------------------------
@@ -1383,41 +2033,11 @@ class EKFACFactors(KroneckerFactors):
 
     After computing the base Kronecker factors ``A_l`` and ``G_l``, this class:
 
-    1. Eigendecomposes each: ``A_l = Q_A Lambda_A Q_A^T``,  ``G_l = Q_G Lambda_G Q_G^T``.
+    1. Eigendecomposes each: ``A_l = Q_A Lambda_A Q_A^T``, ``G_l = Q_G Lambda_G Q_G^T``.
     2. Estimates *corrected* diagonal eigenvalues from a second pass over training
-       data (or a subset), following the EK-FAC procedure in Grosse et al. (2023).
-
-    Parameters
-    ----------
-    model
-        The influence model wrapper.
-    train_dataset
-        Batched training dataset.
-    backend
-        The backend abstraction.
-    layer_map
-        Pre-computed ``LayerParameterMap``.
-    n_ekfac_samples
-        Number of samples (batches are consumed until this many samples are seen)
-        used for corrected eigenvalue estimation.  ``None`` means use all data.
-    fisher_type
-        Fisher variant used for curvature estimation: ``"empirical"`` (default)
-        or ``"true"``.
-    module_partition_size
-        Optional number of supported layers to process per pass.
-    offload_activations_to_cpu
-        Whether to offload hook-captured activations/gradients to CPU.
-    data_partition_size
-        Optional number of batches per data partition.
-    accumulator_offload_mode
-        Accumulator checkpoint mode used at data-partition boundaries:
-        ``"none"`` (default), ``"memory"``, or ``"disk"``.
-    accumulator_offload_dir
-        Optional directory where temporary disk-offload partition files are
-        stored when ``accumulator_offload_mode="disk"``.
-    keep_accumulator_offload_artifacts
-        If ``True``, keep temporary disk-offload partition files after factor
-        computation. Otherwise they are removed.
+       data (or a subset), forming each example's full gradient matrix
+       ``M_s = sum_{c,t} delta_{s,c,t} a_{s,c,t}^T`` before rotating and squaring:
+       ``Lambda_corrected = (1 / N) sum_s (Q_G^T M_s Q_A)^2``.
     """
 
     def __init__(
@@ -1435,7 +2055,6 @@ class EKFACFactors(KroneckerFactors):
         accumulator_offload_dir: Optional[str] = None,
         keep_accumulator_offload_artifacts: bool = False,
     ):
-        # Compute base K-FAC factors (A, G)
         super().__init__(
             model,
             train_dataset,
@@ -1450,37 +2069,26 @@ class EKFACFactors(KroneckerFactors):
             keep_accumulator_offload_artifacts=keep_accumulator_offload_artifacts,
         )
 
-        # Eigendecompose A and G
         self.Q_A: Dict[int, Tensor] = {}
         self.Lambda_A: Dict[int, Tensor] = {}
         self.Q_G: Dict[int, Tensor] = {}
         self.Lambda_G: Dict[int, Tensor] = {}
 
-        for info in layer_map.layers_info:
-            idx = info.layer_idx
-            if idx in self.A:
-                a_factor = self._symmetrize_matrix(self.A[idx])
-                g_factor = self._symmetrize_matrix(self.G[idx])
-                self.A[idx] = a_factor
-                self.G[idx] = g_factor
+        with _no_grad_context(backend):
+            for info in layer_map.layers_info:
+                idx = info.layer_idx
+                if idx not in self.A:
+                    continue
+                self.A[idx] = self._symmetrize_matrix(self.A[idx])
+                self.G[idx] = self._symmetrize_matrix(self.G[idx])
 
-                a_dtype = backend.get_dtype(a_factor)
-                g_dtype = backend.get_dtype(g_factor)
-
-                # Get the eigenvalues/eigenvectors in float64 for stability, then cast back
-                lam_a, q_a = backend.eigh(backend.cast(a_factor, backend.float64_dtype()))
-                lam_g, q_g = backend.eigh(backend.cast(g_factor, backend.float64_dtype()))
+                lam_a, q_a = symmetrize_and_eigh(self.A[idx], backend)
+                lam_g, q_g = symmetrize_and_eigh(self.G[idx], backend)
                 self.Q_A[idx] = q_a
                 self.Lambda_A[idx] = lam_a
                 self.Q_G[idx] = q_g
                 self.Lambda_G[idx] = lam_g
 
-                self.Q_A[idx] = backend.cast(self.Q_A[idx], a_dtype)
-                self.Lambda_A[idx] = backend.cast(self.Lambda_A[idx], a_dtype)
-                self.Q_G[idx] = backend.cast(self.Q_G[idx], g_dtype)
-                self.Lambda_G[idx] = backend.cast(self.Lambda_G[idx], g_dtype)
-
-        # Corrected eigenvalues
         self.Lambda_corrected: Dict[int, Tensor] = {}
         self._corrected_checkpoint: Optional[Dict[str, Any]] = None
         self.n_ekfac_samples = n_ekfac_samples
@@ -1525,7 +2133,7 @@ class EKFACFactors(KroneckerFactors):
 
             _write_checkpoint_metadata(tmp_dir, metadata)
 
-        _atomic_write_directory(path, _writer)
+        atomic_write_directory(path, _writer, prefix=".tmp_kfac_")
 
     @classmethod
     def load_from_dir(
@@ -1570,7 +2178,6 @@ class EKFACFactors(KroneckerFactors):
         instance.accumulator_offload_mode = accumulator_offload_mode
         instance.accumulator_offload_dir = accumulator_offload_dir
         instance.keep_accumulator_offload_artifacts = keep_accumulator_offload_artifacts
-        instance._true_fisher_warning_emitted = bool(metadata.get("true_fisher_fallback_used", False))
         instance._factor_checkpoint = None
 
         instance.A = {}
@@ -1608,60 +2215,25 @@ class EKFACFactors(KroneckerFactors):
                 )
 
             instance.A[layer_idx] = _load_tensor_from_checkpoint(
-                backend,
-                path,
-                layer_idx,
-                "A",
-                tensors["A"],
-                reference_tensor,
+                backend, path, layer_idx, "A", tensors["A"], reference_tensor
             )
             instance.G[layer_idx] = _load_tensor_from_checkpoint(
-                backend,
-                path,
-                layer_idx,
-                "G",
-                tensors["G"],
-                reference_tensor,
+                backend, path, layer_idx, "G", tensors["G"], reference_tensor
             )
             instance.Q_A[layer_idx] = _load_tensor_from_checkpoint(
-                backend,
-                path,
-                layer_idx,
-                "Q_A",
-                tensors["Q_A"],
-                reference_tensor,
+                backend, path, layer_idx, "Q_A", tensors["Q_A"], reference_tensor
             )
             instance.Q_G[layer_idx] = _load_tensor_from_checkpoint(
-                backend,
-                path,
-                layer_idx,
-                "Q_G",
-                tensors["Q_G"],
-                reference_tensor,
+                backend, path, layer_idx, "Q_G", tensors["Q_G"], reference_tensor
             )
             instance.Lambda_A[layer_idx] = _load_tensor_from_checkpoint(
-                backend,
-                path,
-                layer_idx,
-                "Lambda_A",
-                tensors["Lambda_A"],
-                reference_tensor,
+                backend, path, layer_idx, "Lambda_A", tensors["Lambda_A"], reference_tensor
             )
             instance.Lambda_G[layer_idx] = _load_tensor_from_checkpoint(
-                backend,
-                path,
-                layer_idx,
-                "Lambda_G",
-                tensors["Lambda_G"],
-                reference_tensor,
+                backend, path, layer_idx, "Lambda_G", tensors["Lambda_G"], reference_tensor
             )
             instance.Lambda_corrected[layer_idx] = _load_tensor_from_checkpoint(
-                backend,
-                path,
-                layer_idx,
-                "Lambda_corrected",
-                tensors["Lambda_corrected"],
-                reference_tensor,
+                backend, path, layer_idx, "Lambda_corrected", tensors["Lambda_corrected"], reference_tensor
             )
 
         return instance
@@ -1680,13 +2252,14 @@ class EKFACFactors(KroneckerFactors):
     def _checkpoint_corrected_accumulators(
         self,
         corrected_sums: Dict[int, Tensor],
-        n_rows_per_layer: Dict[int, int],
+        n_examples_per_layer: Dict[int, int],
     ) -> None:
         """Store in-memory EK-FAC checkpoint state at data-partition boundaries."""
         self._corrected_checkpoint = {
             "mode": "memory",
             "corrected_sums": corrected_sums,
-            "n_rows_per_layer": n_rows_per_layer,
+            "n_examples_per_layer": n_examples_per_layer,
+            "n_rows_per_layer": n_examples_per_layer,
         }
 
     def _estimate_corrected_eigenvalues_for_layer_partition(
@@ -1695,69 +2268,34 @@ class EKFACFactors(KroneckerFactors):
         n_ekfac_samples: Optional[int],
         layer_infos: List[LayerInfo],
     ) -> None:
-        """Estimate the corrected diagonal eigenvalues for EK-FAC.
+        """Estimate corrected diagonal eigenvalues per example in the K-FAC eigenbasis.
 
-        For each layer l, the corrected eigenvalue matrix ``Λ_corrected`` is a
-        flattened vector of shape ``(n_out * n_in_eff,)`` where ``n_in_eff``
-        includes bias.  Each entry ``(i,j)`` is estimated as:
-
-            E[ (Q_G^T g)_i^2  *  (Q_A^T a)_j^2 ]
-
-        i.e. the expected squared Kronecker-rotated per-sample quantities.
+        For each example ``s``, forms ``M_s = sum_{c,t} delta_{s,c,t} a_{s,c,t}^T``
+        across all positions and repeated uses of the layer, then accumulates
+        ``(Q_G^T M_s Q_A)^2`` and divides by the number of examples ``N``.
         """
         backend = self.backend
         model = self.model
         device_reference = self._get_device_reference_tensor()
 
-        def _to_int(value: Any) -> int:
-            """Convert backend scalar values to Python int."""
-            try:
-                return int(value)
-            except TypeError:
-                return int(value.numpy())
-
-        # Storage for running sums: layer_idx -> (n_out, n_in_eff) accumulator
         corrected_sums: Dict[int, Tensor] = {}
-        n_rows_per_layer: Dict[int, int] = {}
+        n_examples_per_layer: Dict[int, int] = {}
         n_samples = 0
-
-        # Register hooks (same as factor computation)
-        handles = []
-        activations: Dict[int, Tensor] = {}
-        grad_outputs_captured: Dict[int, Tensor] = {}
-
-        for info in layer_infos:
-            idx = info.layer_idx
-
-            def _fwd_hook(layer, inp, out, _idx=idx):
-                a = inp if not isinstance(inp, tuple) else inp[0]
-                if self.offload_activations_to_cpu:
-                    a = backend.to_cpu(a)
-                activations[_idx] = a
-
-            def _bwd_hook(layer, grad_inp, grad_out, _idx=idx):
-                g = grad_out if not isinstance(grad_out, tuple) else grad_out[0]
-                if self.offload_activations_to_cpu:
-                    g = backend.to_cpu(g)
-                grad_outputs_captured[_idx] = g
-
-            handles.append(backend.register_forward_hook(info.layer, _fwd_hook))
-            handles.append(backend.register_backward_hook(info.layer, _bwd_hook))
 
         partition_batch_count = 0
         partition_idx = 0
         partition_paths: List[str] = []
         partition_dir: Optional[str] = None
         if self.accumulator_offload_mode == "disk":
-            partition_dir = self._make_accumulator_partition_dir("ekfac_accumulators")
+            partition_dir = make_partition_dir("ekfac_accumulators", base_dir=self.accumulator_offload_dir)
 
         def _flush_partition_to_checkpoint() -> None:
-            nonlocal corrected_sums, n_rows_per_layer, partition_idx
+            nonlocal corrected_sums, n_examples_per_layer, partition_idx
             if not corrected_sums:
                 return
 
             if self.accumulator_offload_mode == "memory":
-                self._checkpoint_corrected_accumulators(corrected_sums, n_rows_per_layer)
+                self._checkpoint_corrected_accumulators(corrected_sums, n_examples_per_layer)
                 return
 
             if self.accumulator_offload_mode != "disk":
@@ -1766,11 +2304,12 @@ class EKFACFactors(KroneckerFactors):
             if partition_dir is None:
                 raise RuntimeError("partition_dir is required for disk accumulator offload mode.")
 
-            partition_path = self._write_accumulator_partition_to_disk(
+            partition_path = write_tensor_partition_to_disk(
+                backend=backend,
                 partition_dir=partition_dir,
                 partition_idx=partition_idx,
                 tensors={"corrected_sums": corrected_sums},
-                n_rows_per_layer=n_rows_per_layer,
+                n_rows_per_layer=n_examples_per_layer,
             )
             partition_idx += 1
             partition_paths.append(partition_path)
@@ -1781,85 +2320,112 @@ class EKFACFactors(KroneckerFactors):
             }
 
             corrected_sums = {}
-            n_rows_per_layer = {}
+            n_examples_per_layer = {}
 
         try:
-            try:
-                for batch in train_dataset:
-                    if isinstance(batch, (list, tuple)):
-                        batch_tuple = tuple(batch)
-                    else:
-                        batch_tuple = (batch,)
+            for batch in train_dataset:
+                batch_tuple = tuple(batch) if isinstance(batch, (list, tuple)) else (batch,)
+                model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
+                batch_size = _to_int(backend.get_batch_size(model_inp))
+                n_samples += batch_size
 
-                    model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
-                    batch_size = _to_int(backend.get_batch_size(model_inp))
-                    n_samples += batch_size
+                invocations = self._capture_batch_invocations(
+                    model_inp, y_true, sample_weight, layer_infos
+                )
 
-                    activations.clear()
-                    grad_outputs_captured.clear()
-
-                    self._forward_backward(
-                        model, model_inp, y_true, sample_weight,
-                        activations, grad_outputs_captured,
-                        layer_infos=layer_infos,
-                    )
-
+                with _no_grad_context(backend):
                     for info in layer_infos:
                         idx = info.layer_idx
-                        if idx not in activations or idx not in grad_outputs_captured:
-                            continue
-                        if idx not in self.Q_A:
+                        if idx not in invocations or idx not in self.Q_A:
                             continue
 
-                        a = activations[idx]
-                        g = grad_outputs_captured[idx]
-                        if self.offload_activations_to_cpu:
-                            a = backend.to_device(a, reference=device_reference)
-                            g = backend.to_device(g, reference=device_reference)
+                        q_a = self.Q_A[idx]
+                        q_g = self.Q_G[idx]
+                        q_g_t = backend.transpose(q_g)
 
-                        a_mat, g_mat = self._prepare_activation_gradient(info, a, g)
+                        a_parts: List[Tensor] = []
+                        g_parts: List[Tensor] = []
+                        layer_batch_size: Optional[int] = None
 
-                        a_rows = _to_int(backend.get_batch_size(a_mat))
-                        g_rows = _to_int(backend.get_batch_size(g_mat))
-                        if a_rows != g_rows:
-                            raise ValueError(
-                                f"Activation/gradient row mismatch for layer {idx}: "
-                                f"{a_rows} vs {g_rows}."
+                        for a_raw, g_raw in invocations[idx]:
+                            if self.offload_activations_to_cpu:
+                                a = backend.to_device(a_raw, reference=device_reference)
+                                g = backend.to_device(g_raw, reference=device_reference)
+                            else:
+                                a = a_raw
+                                g = g_raw
+                            a = _detach_tensor(backend, a)
+                            g = _detach_tensor(backend, g)
+
+                            a_3d, g_3d = self._prepare_invocation_3d(info, a, g)
+                            b_sz = _to_int(backend.get_batch_size(a_3d))
+                            n_pos = int(backend.tensor_shape(a_3d)[1])
+                            if layer_batch_size is None:
+                                layer_batch_size = b_sz
+
+                            pos_w = self._build_position_weights_for_invocation(
+                                batch_size=b_sz,
+                                n_positions=n_pos,
+                                sample_weight=sample_weight,
+                                y_true=y_true,
+                                loss_function=model.loss_function,
+                                reference_tensor=a_3d,
                             )
+                            if pos_w is not None:
+                                zeros_pw = backend.zeros_like(pos_w)
+                                active_mask = backend.cast(
+                                    backend.expand_dims(pos_w > zeros_pw, axis=-1),
+                                    backend.get_dtype(g_3d),
+                                )
+                                g_3d = g_3d * active_mask
 
-                        n_rows_per_layer[idx] = n_rows_per_layer.get(idx, 0) + a_rows
+                            a_parts.append(a_3d)
+                            g_parts.append(g_3d)
 
-                        # Rotate into eigenbasis: (batch, n_in_eff) @ Q_A -> (batch, n_in_eff)
-                        a_rot = backend.matmul(a_mat, self.Q_A[idx])
-                        # (batch, n_out) @ Q_G -> (batch, n_out)
-                        g_rot = backend.matmul(g_mat, self.Q_G[idx])
+                        if not a_parts or layer_batch_size is None:
+                            continue
 
-                        # Corrected eigenvalue: E[ g_rot_i^2 * a_rot_j^2 ]
-                        # g_rot^2: (batch, n_out), a_rot^2: (batch, n_in_eff)
-                        # Outer per sample then average: (batch, n_out, 1) * (batch, 1, n_in_eff)
-                        # Sum across batch -> (n_out, n_in_eff)
-                        g_sq = backend.multiply(g_rot, g_rot)  # (batch, n_out)
-                        a_sq = backend.multiply(a_rot, a_rot)  # (batch, n_in_eff)
+                        if len(a_parts) == 1:
+                            a_seq = a_parts[0]
+                            g_seq = g_parts[0]
+                        else:
+                            a_seq = backend.concat(a_parts, axis=1)
+                            g_seq = backend.concat(g_parts, axis=1)
 
-                        # Equivalent to summing per-sample outer products, but avoids
-                        # materializing a large 3-D tensor of shape
-                        # (batch, n_out, n_in_eff).
-                        batch_sum = backend.matmul(backend.transpose(g_sq), a_sq)
+                        total_positions = int(backend.tensor_shape(a_seq)[1])
+                        if total_positions == 1:
+                            # Single position and single invocation: no cross-position terms,
+                            # so (Q_G^T (g a^T) Q_A)^2 = (Q_G^T g)^2 (Q_A^T a)^2 without
+                            # materializing a (B, n_out, n_in_eff) tensor.
+                            a_2d = backend.squeeze(a_seq, axis=1)
+                            g_2d = backend.squeeze(g_seq, axis=1)
+                            a_rot = backend.matmul(a_2d, q_a)
+                            g_rot = backend.matmul(g_2d, q_g)
+                            batch_sum = backend.matmul(
+                                backend.transpose(backend.multiply(g_rot, g_rot)),
+                                backend.multiply(a_rot, a_rot),
+                            )
+                        else:
+                            # Multiple positions or repeated calls: sum per example first
+                            # M_s = sum_{c,t} delta_{s,c,t} a_{s,c,t}^T  -> (B, n_out, n_in_eff)
+                            # then rotate once per example: Q_G^T M_s Q_A.
+                            per_example_grad = backend.einsum("bto,bti->boi", g_seq, a_seq)
+                            rotated = backend.matmul(backend.matmul(q_g_t, per_example_grad), q_a)
+                            batch_sum = backend.reduce_sum(backend.multiply(rotated, rotated), axis=0)
+
+                        n_examples_per_layer[idx] = n_examples_per_layer.get(idx, 0) + layer_batch_size
                         if idx not in corrected_sums:
                             corrected_sums[idx] = batch_sum
                         else:
                             corrected_sums[idx] = corrected_sums[idx] + batch_sum
 
-                    partition_batch_count += 1
-                    if self.data_partition_size is not None and partition_batch_count >= self.data_partition_size:
-                        _flush_partition_to_checkpoint()
-                        partition_batch_count = 0
+                partition_batch_count += 1
+                if self.data_partition_size is not None and partition_batch_count >= self.data_partition_size:
+                    _flush_partition_to_checkpoint()
+                    partition_batch_count = 0
 
-                    if n_ekfac_samples is not None and n_samples >= n_ekfac_samples:
-                        break
-            finally:
-                for h in handles:
-                    backend.remove_hook(h)
+                if n_ekfac_samples is not None and n_samples >= n_ekfac_samples:
+                    break
 
             if self.data_partition_size is not None and partition_batch_count > 0:
                 _flush_partition_to_checkpoint()
@@ -1867,41 +2433,38 @@ class EKFACFactors(KroneckerFactors):
             if self.accumulator_offload_mode == "disk":
                 _flush_partition_to_checkpoint()
 
-            if self.accumulator_offload_mode == "disk":
-                merged_tensors, merged_rows = self._merge_accumulator_partitions_from_disk(
-                    partition_paths,
-                    tensor_names=("corrected_sums",),
-                )
-                merged_corrected = merged_tensors["corrected_sums"]
-
-                for info in layer_infos:
-                    idx = info.layer_idx
-                    if idx not in merged_corrected:
-                        continue
-
-                    n_rows = merged_rows.get(idx, 0)
-                    if n_rows <= 0:
-                        continue
-
-                    corrected_array = merged_corrected[idx] / float(n_rows)
-                    corrected_tensor = backend.to_device(
-                        backend.convert_to_tensor(corrected_array),
-                        reference=device_reference,
+            with _no_grad_context(backend):
+                if self.accumulator_offload_mode == "disk":
+                    merged_tensors, merged_examples = merge_tensor_partitions_from_disk(
+                        partition_paths,
+                        tensor_names=("corrected_sums",),
                     )
-                    self.Lambda_corrected[idx] = backend.reshape(corrected_tensor, (-1,))
-            else:
-                # Normalize and flatten
-                for info in layer_infos:
-                    idx = info.layer_idx
-                    if idx not in corrected_sums:
-                        continue
+                    merged_corrected = merged_tensors["corrected_sums"]
 
-                    n_rows = n_rows_per_layer.get(idx, 0)
-                    if n_rows <= 0:
-                        continue
+                    for info in layer_infos:
+                        idx = info.layer_idx
+                        if idx not in merged_corrected:
+                            continue
+                        n_examples = merged_examples.get(idx, 0)
+                        if n_examples <= 0:
+                            continue
 
-                    # (n_out, n_in_eff) -> flatten to (n_out * n_in_eff,)
-                    corrected_factor = corrected_sums[idx] / float(n_rows)
-                    self.Lambda_corrected[idx] = backend.reshape(corrected_factor, (-1,))
+                        corrected_array = merged_corrected[idx] / float(n_examples)
+                        corrected_tensor = backend.to_device(
+                            backend.convert_to_tensor(corrected_array),
+                            reference=device_reference,
+                        )
+                        self.Lambda_corrected[idx] = backend.reshape(corrected_tensor, (-1,))
+                else:
+                    for info in layer_infos:
+                        idx = info.layer_idx
+                        if idx not in corrected_sums:
+                            continue
+                        n_examples = n_examples_per_layer.get(idx, 0)
+                        if n_examples <= 0:
+                            continue
+
+                        corrected_factor = corrected_sums[idx] / float(n_examples)
+                        self.Lambda_corrected[idx] = backend.reshape(corrected_factor, (-1,))
         finally:
-            self._cleanup_accumulator_partition_dir(partition_dir)
+            cleanup_partition_dir(partition_dir, keep_artifacts=self.keep_accumulator_offload_artifacts)
