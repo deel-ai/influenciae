@@ -7,7 +7,7 @@ Configuration and helpers for query-batched influence computation.
 """
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union, cast
 
 from .backend import BaseBackend
 from .kfac_factors import LayerInfo
@@ -44,8 +44,24 @@ class QueryBatchingConfig:
         more scoring passes.
     score_module_partitions
         Number of contiguous layer partitions used when scoring per-module
-        low-rank query representations. This has no effect for dense query
-        representations or for global low-rank compression.
+        low-rank query representations. Partitioning computes per-sample
+        training Jacobians one module partition at a time to bound peak
+        Jacobian memory (at the cost of one gradient pass per partition).
+        This has no effect for dense query representations or for global
+        low-rank compression.
+    nested_score_storage
+        Backing storage strategy used by the legacy nested API
+        (``estimate_influence_values_query_batched`` /
+        ``estimate_influence_values_in_batches(..., preconditioning_mode=QUERY)``)
+        when ``query_gradient_accumulation_steps > 1`` so multiple per-query-batch
+        views can be iterated after a single training scan: ``"memory"`` (default,
+        retains one query group's scores in RAM) or ``"disk"`` (streams to
+        temporary ``.npz`` files on disk with O(1) training-batch RAM).
+        Has no effect on ``stream_influence_values_query_batched`` or ``top_k``,
+        which always stream with bounded O(1)-batch memory.
+    score_storage_dir
+        Optional base directory for temporary files when
+        ``nested_score_storage="disk"``.
     """
 
     query_gradient_low_rank: Optional[int] = None
@@ -53,6 +69,8 @@ class QueryBatchingConfig:
     query_gradient_accumulation_steps: int = 1
     score_data_partitions: int = 1
     score_module_partitions: int = 1
+    nested_score_storage: str = "memory"
+    score_storage_dir: Optional[str] = None
 
     def validate(self) -> None:
         """Validate query batching settings."""
@@ -64,6 +82,8 @@ class QueryBatchingConfig:
             raise ValueError("score_module_partitions must be strictly positive.")
         if self.query_gradient_low_rank is not None and self.query_gradient_low_rank <= 0:
             raise ValueError("query_gradient_low_rank must be strictly positive or None.")
+        if self.nested_score_storage not in ("memory", "disk"):
+            raise ValueError("nested_score_storage must be either 'memory' or 'disk'.")
 
 
 LowRankModuleValue = Union[Tensor, Tuple[Tensor, Tensor]]
@@ -97,7 +117,8 @@ class LowRankGradient:
                     backend.concat(right_parts, axis=0),
                 )
             else:
-                merged[key] = backend.concat([grad.module_values[key] for grad in all_grads], axis=0)
+                tensor_parts = [cast(Tensor, grad.module_values[key]) for grad in all_grads]
+                merged[key] = backend.concat(tensor_parts, axis=0)
         return LowRankGradient(merged, is_global=self.is_global)
 
     def dot_with_modules(
@@ -111,9 +132,11 @@ class LowRankGradient:
             if not isinstance(value, tuple):
                 raise ValueError("Global low-rank gradients must store a (left, right) tuple.")
             left, right = value
-            train_tensor = module_tensors[-1]
-            projected = backend.matmul(right, backend.transpose(train_tensor))
-            return backend.matmul(left, projected)
+            left_sq = backend.squeeze(left, axis=0)    # (nb_params, rank)
+            right_sq = backend.squeeze(right, axis=0)  # (rank, n_query)
+            train_tensor = module_tensors[-1]          # (n_train, nb_params)
+            projected = backend.matmul(backend.transpose(left_sq), backend.transpose(train_tensor))
+            return backend.matmul(backend.transpose(right_sq), projected)
 
         scores = None
         for layer_idx, value in self.module_values.items():
@@ -153,7 +176,7 @@ def concat_query_representations(
     first = representations[0]
     if isinstance(first, LowRankGradient):
         return first.concat([rep for rep in representations[1:] if isinstance(rep, LowRankGradient)], backend)
-    return backend.concat(list(representations), axis=0)
+    return backend.concat([cast(Tensor, rep) for rep in representations], axis=0)
 
 
 def _einsum_full_rank(query_tensor: Tensor, train_tensor: Tensor, backend: BaseBackend) -> Tensor:
