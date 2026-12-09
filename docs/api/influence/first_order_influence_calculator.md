@@ -28,31 +28,41 @@ to `True`.
 
 ## Query Batching
 
-`FirstOrderInfluenceCalculator` also supports query-side preconditioning through
-`preconditioning_mode=PreconditioningMode.QUERY`.
+`FirstOrderInfluenceCalculator` supports query-side preconditioning through:
 
-This mode applies the IHVP to query gradients instead of training gradients and is useful when
-the number of query points is much smaller than the number of training points.
+- `stream_influence_values_query_batched()` for strictly bounded-memory grouped streaming
+  (retaining one accumulated query group and one training batch at a time), and
+- `preconditioning_mode=PreconditioningMode.QUERY` on `estimate_influence_values_in_batches()`
+  and `top_k()`.
 
-See [Query batching](query_batching.md) for the supported IHVP implementations, available
-configuration options, and usage examples.
+This mode applies the IHVP once per query batch instead of to every training point, and shares
+training gradients between scoring and RelatIF normalization (`normalize=True`).
+
+See [Query batching](query_batching.md) for supported K-FAC/EK-FAC curvature configurations,
+streaming and disk-backed storage contracts, configuration options, and measured runtime vs
+memory tradeoffs.
 
 ## Reusing K-FAC / EK-FAC factors
 
-You can cache K-FAC/EK-FAC factors to disk and reuse them across runs by passing an IHVP factory:
+You can cache K-FAC/EK-FAC factors to disk and reuse them across runs by passing an IHVP factory.
+Factor checkpoints validate schema version, parameter spans, capture semantics, and Fisher type
+on load (pass `overwrite_factors=True` to refresh an older checkpoint):
 
 ```python
-from deel.influenciae.common import InfluenceModel, KfacIHVPFactory
+from deel.influenciae.common import EkfacIHVPFactory, InfluenceModel
 from deel.influenciae.influence import FirstOrderInfluenceCalculator
 
-influence_model = InfluenceModel(model, start_layer=-1, loss_function=loss_fn)
+influence_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
 
-# First run: computes factors and writes them to disk.
-kfac_factory = KfacIHVPFactory(factors_path="./artifacts/kfac_factors")
-calculator = FirstOrderInfluenceCalculator(influence_model, train_dataset, ihvp_calculator=kfac_factory)
+# First run: computes factors and writes them to disk (relative damping per Grosse et al., 2023).
+ekfac_factory = EkfacIHVPFactory(
+    damping_mode="relative",
+    factors_path="./artifacts/ekfac_factors",
+)
+calculator = FirstOrderInfluenceCalculator(influence_model, train_dataset, ihvp_calculator=ekfac_factory)
 
 # Later runs: loads factors from the same path instead of recomputing.
-calculator = FirstOrderInfluenceCalculator(influence_model, train_dataset, ihvp_calculator=kfac_factory)
+calculator = FirstOrderInfluenceCalculator(influence_model, train_dataset, ihvp_calculator=ekfac_factory)
 ```
 
 ## Notebooks

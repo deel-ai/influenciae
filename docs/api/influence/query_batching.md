@@ -3,114 +3,163 @@
 `FirstOrderInfluenceCalculator` supports a query-side execution mode that applies the inverse-
 hessian-vector product to query gradients before scoring them against raw training gradients.
 
-This mode is enabled with `preconditioning_mode=PreconditioningMode.QUERY` when calling
-`estimate_influence_values_in_batches()` or `top_k()`.
+This mode is available through:
+
+- `stream_influence_values_query_batched()` — **bounded-memory grouped streaming** (retains one
+  accumulated query group and one training batch at a time),
+- `estimate_influence_values_in_batches(..., preconditioning_mode=PreconditioningMode.QUERY)` —
+  the legacy nested `(query_batch, scores_dataset)` format, and
+- `top_k(..., preconditioning_mode=PreconditioningMode.QUERY)` — streaming top-k / bottom-k
+  (`ORDER.DESCENDING` and `ORDER.ASCENDING`).
 
 It follows the same core idea used in Kronfluence and in Grosse et al. (2023): when the number
-of query points is small compared to the number of training points, it is often cheaper to
-precondition the query gradients once and reuse them across the whole training set.
+of query points is small compared to the number of training points, it is cheaper to precondition
+each query batch once and stream raw training gradients against the accumulated query group.
 
-## When to use it
+## Supported IHVP & curvature configurations
 
-Query batching is useful when:
-
-- the training set is much larger than the set of query points,
-- train-side influence vectors would be expensive to materialize or cache,
-- you want to combine query accumulation, train-batch partitioning, or optional low-rank query compression.
-
-The resulting dataset structure is the same as with the standard batched scoring API: each original
-query batch is paired with a dataset-like object yielding `(train_batch, scores)`.
-
-## Supported IHVP implementations
-
-Query-side preconditioning requires an IHVP calculator with
-`supports_query_preconditioning=True`.
-
-The currently supported implementations are:
+Query-side preconditioning requires an IHVP calculator with `supports_query_preconditioning=True`:
 
 - `ExactIHVP`
 - `KfacIHVP`
 - `EkfacIHVP`
 
-Iterative methods such as `ConjugateGradientDescentIHVP` keep the standard train-side path only.
+Iterative methods (`ConjugateGradientDescentIHVP`, `LissaIHVP`) keep the train-side path only.
+
+### Supported K-FAC / EK-FAC curvature configurations
+
+- **Layer types:** `nn.Linear` / `tf.keras.layers.Dense` (including 3-D+ sequence inputs and
+  inline Keras activations on exact `Dense`/`Conv2D`) and `nn.Conv2d` / `tf.keras.layers.Conv2D`
+  with `groups=1`, zero padding (`"valid"`, `"same"`, or integer padding in PyTorch), and
+  `channels_last` in TensorFlow. Unsupported convolution options (e.g. `groups != 1`,
+  `padding_mode != "zeros"`, `channels_first`) and custom Keras layer subclasses with inline
+  activations are rejected at construction time.
+- **Watched parameters:** Weight and bias flat spans are tracked independently. A frozen or
+  unwatched bias is excluded from `A_l`; watching a bias without its kernel raises `ValueError`.
+- **Shared weights & masks:** Repeated module calls, spatial convolution locations, and sequence
+  positions are paired per invocation. K-FAC uses K-FAC-expand scaling (`A_l` averaged over active
+  positions, `G_l` summed over active positions per example and averaged over examples); EK-FAC
+  forms the per-example gradient matrix $M_s = \sum_{c,t} \delta_{s,c,t} a_{s,c,t}^{\mathsf T}$
+  across all positions and calls before rotating and squaring. Masked positions (`sample_weight == 0`
+  or `ignore_index`) are excluded from active counts and activation moments.
+- **Fisher variants:**
+  - `fisher_type="empirical"` (default): differentiates `model.loss_function` on observed targets.
+  - `fisher_type="true"`: samples targets from the modeled predictive distribution and differentiates
+    its negative log-likelihood score (unit-variance Gaussian `0.5 * sum((f - y)^2)` for MSE losses,
+    unweighted categorical NLL for cross-entropy, elementwise Bernoulli NLL for binary cross-entropy).
+    Unsupported losses or options (e.g. `L1Loss`, `Huber`, `label_smoothing != 0`, class weights)
+    raise `ValueError` rather than falling back silently.
+- **Damping:** `EkfacIHVP` defaults to `damping_mode="scalar"` with `damping=1e-4` for compatibility.
+  Pass `damping_mode="relative"` (defaults to `damping=0.1`) for Grosse et al.'s per-layer damping
+  $\lambda_l = 0.1\,\mathrm{mean}(\Lambda_l)$. Singular blocks (e.g. zero-curvature layers under
+  relative damping) are controlled via `singular_block_policy="zero"` (default pseudoinverse zeroing)
+  or `"raise"`.
+- **Factor checkpoints:** Factor directories use schema version 2 and validate parameter spans,
+  capture semantics, and Fisher semantics on load; stale v1 checkpoints are rejected.
+
+## Streaming vs nested storage contract
+
+| API | Output shape | Peak training-score RAM | Shuffled `train_set` |
+| --- | --- | --- | --- |
+| `stream_influence_values_query_batched()` | `(query_batches, train_batch, group_scores)` | **O(1) training batch** | Always aligned |
+| `top_k(..., preconditioning_mode=QUERY)` | `(query_batch, values, samples)` | **O(group\_size × k)** | Always aligned |
+| `estimate_influence_values_in_batches(..., QUERY)` with `accumulation=1` | `(query_batch, scores_ds)` | **O(1) training batch** (lazy stream) | Aligned per iteration |
+| `estimate_influence_values_in_batches(..., QUERY)` with `accumulation>1`, `nested_score_storage="memory"` | `(query_batch, scores_ds)` | **O(N\_train)** per group (single scan) | Aligned across group views |
+| `estimate_influence_values_in_batches(..., QUERY)` with `accumulation>1`, `nested_score_storage="disk"` | `(query_batch, scores_ds)` | **O(1) training batch** (temp `.npz` files) | Aligned across group views |
+
+For large corpora, prefer `stream_influence_values_query_batched()` or `top_k()`, or set
+`nested_score_storage="disk"` when using the nested API with `query_gradient_accumulation_steps > 1`.
 
 ## Basic usage
 
 ```python
-from deel.influenciae.common import ExactIHVP, InfluenceModel
+from deel.influenciae.common import EkfacIHVP, InfluenceModel
 from deel.influenciae.common.query_batching import PreconditioningMode, QueryBatchingConfig
 from deel.influenciae.influence import FirstOrderInfluenceCalculator
 
-influence_model = InfluenceModel(model, start_layer=-1, loss_function=loss_fn)
-ihvp = ExactIHVP(influence_model, train_dataset)
+influence_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+ihvp = EkfacIHVP(influence_model, train_dataset, damping_mode="relative")
 calculator = FirstOrderInfluenceCalculator(influence_model, train_dataset, ihvp)
 
+config = QueryBatchingConfig(
+    query_gradient_accumulation_steps=2,
+    score_data_partitions=2,
+)
+
+# Bounded-memory grouped streaming:
+for query_batches, train_batch, group_scores in calculator.stream_influence_values_query_batched(
+    samples_to_explain,
+    train_dataset,
+    config=config,
+):
+    ...
+
+# Legacy nested API (with disk backing for bounded RAM when accumulation > 1):
 scores = calculator.estimate_influence_values_in_batches(
     samples_to_explain,
     train_dataset,
     preconditioning_mode=PreconditioningMode.QUERY,
     query_batching_config=QueryBatchingConfig(
         query_gradient_accumulation_steps=2,
-        score_data_partitions=2,
+        nested_score_storage="disk",
     ),
 )
 ```
-
-## Top-k usage
-
-```python
-top_k = calculator.top_k(
-    samples_to_explain,
-    train_dataset,
-    k=5,
-    preconditioning_mode=PreconditioningMode.QUERY,
-    query_batching_config=QueryBatchingConfig(query_gradient_accumulation_steps=2),
-)
-```
-
-`top_k()` keeps one output per original query batch and uses the dedicated query-side streaming
-implementation internally.
 
 ## Configuration
 
 `QueryBatchingConfig` exposes the following controls:
 
-- `query_gradient_accumulation_steps`: number of query batches to merge before scoring.
-- `query_gradient_low_rank`: optional low-rank compression rank for preconditioned query gradients.
-- `query_gradient_svd_dtype`: optional dtype used during low-rank compression.
-- `score_data_partitions`: number of contiguous row partitions used when scoring each training batch.
-- `score_module_partitions`: number of module partitions used with factorized IHVP methods.
+- `query_gradient_accumulation_steps`: number of query batches merged into one query group before
+  scanning `train_set`.
+- `query_gradient_low_rank`: optional SVD rank used to compress preconditioned query gradients
+  (per-module for `KfacIHVP`/`EkfacIHVP`, global for `ExactIHVP`).
+- `query_gradient_svd_dtype`: optional factorization dtype (e.g. `torch.float64` / `tf.float64`);
+  compressed factors are cast back to the scoring dtype before contraction.
+- `score_data_partitions`: splits each training batch into contiguous row chunks during scoring
+  (works with short tail batches in both PyTorch and TensorFlow).
+- `score_module_partitions`: for per-module low-rank scoring, computes training Jacobians one
+  module partition at a time to bound peak Jacobian memory (at the cost of one gradient pass per
+  partition).
+- `nested_score_storage` / `score_storage_dir`: explicit `"memory"` or `"disk"` backing storage
+  for the legacy nested API when `query_gradient_accumulation_steps > 1`.
 
-## Low-rank compression
+## Measured tradeoffs (runtime vs memory)
 
-When `query_gradient_low_rank` is set, the preconditioned query representation is compressed before
-scoring:
+Benchmarks on PyTorch (`torch 2.7.0`, CPU and CUDA) with identical inputs, separating EK-FAC
+curvature setup from scoring (`damping_mode="relative"`, `n_train=512`, `n_query=16` on a biased
+3-layer MLP with 8,840 params, and `n_train=256`, `n_query=8`, `T=8` on a shared-weight sequence
+MLP with 1,584 params):
 
-- `ExactIHVP` uses a global low-rank representation of the full flattened query gradient matrix.
-- `KfacIHVP` and `EkfacIHVP` can keep the representation factorized per module.
+| Workload (CUDA) | Mode | Time | Train passes | Top-10 overlap vs dense |
+| --- | --- | ---: | ---: | ---: |
+| Biased 3-layer MLP | EK-FAC setup | 0.832 s | — | — |
+| Biased 3-layer MLP | Train-side cached | 0.243 s | 3 | 1.00 |
+| Biased 3-layer MLP | Dense query stream | 0.185 s | 1 | 1.00 (`max_err=3.0e-4`) |
+| Biased 3-layer MLP | Per-layer low-rank (`r=8, mp=1`) | 0.543 s | 1 | 0.98 (`rel_err=2.8e-2`) |
+| Biased 3-layer MLP | Per-layer low-rank (`r=8, mp=2`) | 0.608 s | 1 | 0.99 (`rel_err=2.9e-2`) |
+| Sequence MLP (`T=8`) | EK-FAC setup | 0.201 s | — | — |
+| Sequence MLP (`T=8`) | Train-side cached | 0.183 s | 3 | 1.00 |
+| Sequence MLP (`T=8`) | Dense query stream | 0.120 s | 1 | 1.00 (`max_err=4.6e-5`) |
+| Sequence MLP (`T=8`) | Per-layer low-rank (`r=8, mp=1`) | 0.278 s | 1 | 0.94 (`rel_err=6.2e-2`) |
+| Sequence MLP (`T=8`) | Per-layer low-rank (`r=8, mp=2`) | 0.314 s | 1 | 0.94 (`rel_err=6.2e-2`) |
 
-Per-module low-rank compression is useful when the K-FAC or EK-FAC query representation is naturally
-structured by layer. Global low-rank compression is still available for ExactIHVP.
+**Separate runtime savings from memory savings:**
+
+- **Faster runtime:** Dense query-batched streaming reduces training passes to 1 per query group
+  and applies the IHVP once per query batch rather than to every training sample (1.3–1.5× faster
+  on CUDA here, with exact dense agreement).
+- **Lower peak memory (higher compute):** `stream_influence_values_query_batched()` and
+  `nested_score_storage="disk"` bound training-score RAM to $O(1)$ batches;
+  `query_gradient_low_rank` shrinks stored query representations on large layers (adding SVD and
+  einsum overhead); `score_module_partitions > 1` bounds per-batch Jacobian memory by partitioning
+  watched weights across gradient passes.
 
 ## Normalization
 
-When `normalize=True`, query mode preserves the standard RelatIF semantics: scores are normalized by
-the norm of the train-side IHVP vectors rather than the query-side preconditioned representation.
-
-## Known constraints
-
-- Query mode rejects train-side influence-vector load/save/cache options.
-- Query-side preconditioning is only available for IHVP implementations where
-  `supports_query_preconditioning=True`.
-- TensorFlow currently computes low-rank SVDs via full `tf.linalg.svd` followed by truncation.
-- Global low-rank representations are materialized back to dense when multiple query batches are
-  accumulated together, because their SVD factors are batch-local.
-
-## Notes
-
-- `load_influence_vector_path`, `save_influence_vector_path`, and non-default influence-vector cache
-  settings apply to the standard train-side path and are rejected in query mode.
-- RelatIF normalization still uses the original train-side normalization semantics.
+When `normalize=True`, query mode preserves RelatIF semantics by normalizing scores with the
+train-side IHVP norm $\|H^{-1} g_{\text{train}}\|_2$. Each training batch's gradient is computed
+once and shared between scoring and RelatIF norm accumulation.
 
 ## References
 
