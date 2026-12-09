@@ -971,3 +971,391 @@ def test_ekfac_disk_offload_matches_baseline(seed, tmp_path):
             rtol=1e-6,
             atol=1e-8,
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Independent-oracle merge-gate tests (Phases 1 & 2)
+# ---------------------------------------------------------------------------
+
+def _direct_per_example_param_grads_pytorch(model, params, loss_fn, x_all, y_all):
+    """Differentiate each example directly wrt *params* (independent oracle)."""
+    per_example = []
+    for i in range(x_all.shape[0]):
+        model.zero_grad(set_to_none=True)
+        pred = model(x_all[i:i + 1])
+        loss = loss_fn(pred, y_all[i:i + 1]).sum()
+        grads = torch.autograd.grad(loss, params)
+        per_example.append([g.detach().cpu().numpy() for g in grads])
+    return per_example
+
+
+def test_biased_multi_output_linear_matches_independent_dense_oracle_pytorch():
+    """K-FAC and EK-FAC must match dense solves on a biased multi-output layer."""
+    torch.manual_seed(17)
+    layer = nn.Linear(4, 3, bias=True, dtype=torch.float64)
+    model = nn.Sequential(layer)
+    loss_fn = nn.MSELoss(reduction="none")
+
+    x = torch.randn(10, 4, dtype=torch.float64)
+    y = torch.randn(10, 3, dtype=torch.float64)
+    train_loader = DataLoader(TensorDataset(x, y), batch_size=5, shuffle=False)
+    influence_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    damping = 0.25
+    kfac = KfacIHVP(influence_model, train_loader, damping=damping, fisher_type="empirical")
+    ekfac = EkfacIHVP(influence_model, train_loader, damping=damping, fisher_type="empirical")
+
+    # Build independent oracles directly from inputs, outputs, and direct autograd grads
+    x_np = x.detach().numpy()
+    x_aug = np.concatenate([x_np, np.ones((x_np.shape[0], 1), dtype=np.float64)], axis=1)
+    preds = layer(x).detach().numpy()
+    deltas = 2.0 * (preds - y.detach().numpy())  # d/dz sum((z - y)^2)
+
+    A_oracle = (x_aug.T @ x_aug) / x_np.shape[0]
+    G_oracle = (deltas.T @ deltas) / x_np.shape[0]
+    _, q_a_oracle = np.linalg.eigh(A_oracle)
+    _, q_g_oracle = np.linalg.eigh(G_oracle)
+
+    # Independent per-example parameter gradients -> augmented matrix M_s = [dW, db]
+    direct_grads = _direct_per_example_param_grads_pytorch(model, [layer.weight, layer.bias], loss_fn, x, y)
+    m_list = [np.concatenate([dw, db[:, None]], axis=1) for dw, db in direct_grads]
+    lam_ekfac_oracle = np.mean([(q_g_oracle.T @ m @ q_a_oracle) ** 2 for m in m_list], axis=0)
+
+    # Permutation from row-major augmented [W(n_out, n_in), b(n_out, 1)] to flat [vec(W), b]
+    n_out, n_in = 3, 4
+    n_in_eff = n_in + 1
+    perm_aug_to_flat = []
+    for r in range(n_out):
+        for c in range(n_in):
+            perm_aug_to_flat.append(r * n_in_eff + c)
+    for r in range(n_out):
+        perm_aug_to_flat.append(r * n_in_eff + n_in)
+
+    F_kfac_aug = np.kron(G_oracle, A_oracle)
+    F_kfac_flat = F_kfac_aug[np.ix_(perm_aug_to_flat, perm_aug_to_flat)]
+
+    Q_kron = np.kron(q_g_oracle, q_a_oracle)
+    F_ekfac_aug = Q_kron @ np.diag(lam_ekfac_oracle.reshape(-1)) @ Q_kron.T
+    F_ekfac_flat = F_ekfac_aug[np.ix_(perm_aug_to_flat, perm_aug_to_flat)]
+
+    v = torch.randn(4, n_out * n_in_eff, dtype=torch.float64)
+    v_np = v.numpy()
+
+    kfac_out = kfac.precondition_gradient(v).detach().numpy()
+    ekfac_out = ekfac.precondition_gradient(v).detach().numpy()
+
+    kfac_expected = np.linalg.solve(F_kfac_flat + damping * np.eye(n_out * n_in_eff), v_np.T)
+    ekfac_expected = np.linalg.solve(F_ekfac_flat + damping * np.eye(n_out * n_in_eff), v_np.T)
+
+    np.testing.assert_allclose(kfac_out, kfac_expected, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ekfac_out, ekfac_expected, rtol=1e-10, atol=1e-10)
+
+
+def test_frozen_bias_and_reordered_watched_params_pytorch():
+    """Frozen bias must be excluded from A; bias-only selection must raise; reordered weights must work."""
+    from deel.influenciae.common import BaseInfluenceModel
+
+    torch.manual_seed(21)
+    layer = nn.Linear(4, 3, bias=True, dtype=torch.float64)
+    layer.bias.requires_grad_(False)
+    model = nn.Sequential(layer)
+    loss_fn = nn.MSELoss(reduction="none")
+
+    x = torch.randn(8, 4, dtype=torch.float64)
+    y = torch.randn(8, 3, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y), batch_size=4, shuffle=False)
+
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    kfac = KfacIHVP(inf_model, loader, damping=0.1)
+    assert kfac.layer_map.layers_info[0].has_bias is False
+    assert tuple(kfac.factors.A[0].shape) == (4, 4)
+
+    v = torch.randn(2, 12, dtype=torch.float64)
+    out = kfac.precondition_gradient(v).detach().numpy()
+    F_oracle = np.kron(kfac.factors.G[0].numpy(), kfac.factors.A[0].numpy())
+    expected = np.linalg.solve(F_oracle + 0.1 * np.eye(12), v.numpy().T)
+    np.testing.assert_allclose(out, expected, rtol=1e-10, atol=1e-10)
+
+    # Bias-only watched parameter must raise at mapping time
+    layer2 = nn.Linear(4, 3, bias=True, dtype=torch.float64)
+    model2 = nn.Sequential(layer2)
+    bias_only_model = BaseInfluenceModel(model2, weights_to_watch=[layer2.bias], loss_function=loss_fn)
+    with pytest.raises(ValueError, match="watched bias"):
+        LayerParameterMap(bias_only_model, bias_only_model.backend)
+
+    # Reordered [bias, weight] must match canonical [weight, bias] after permutation
+    canon_model = BaseInfluenceModel(model2, weights_to_watch=[layer2.weight, layer2.bias], loss_function=loss_fn)
+    rev_model = BaseInfluenceModel(model2, weights_to_watch=[layer2.bias, layer2.weight], loss_function=loss_fn)
+    ek_canon = EkfacIHVP(canon_model, loader, damping=0.1)
+    ek_rev = EkfacIHVP(rev_model, loader, damping=0.1)
+    v_w = torch.randn(3, 12, dtype=torch.float64)
+    v_b = torch.randn(3, 3, dtype=torch.float64)
+    out_canon = ek_canon.precondition_gradient(torch.cat([v_w, v_b], dim=1)).detach().numpy()
+    out_rev = ek_rev.precondition_gradient(torch.cat([v_b, v_w], dim=1)).detach().numpy()
+    np.testing.assert_allclose(out_rev[:3], out_canon[12:], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(out_rev[3:], out_canon[:12], rtol=1e-10, atol=1e-10)
+
+
+def test_sequence_linear_and_masked_positions_pytorch():
+    """3-D sequence Linear must tie factors to kernel dims, include cross-terms, and honor masks."""
+    torch.manual_seed(31)
+    layer = nn.Linear(4, 3, bias=True, dtype=torch.float64)
+    model = nn.Sequential(layer)
+    loss_fn = nn.MSELoss(reduction="none")
+
+    x = torch.randn(6, 5, 4, dtype=torch.float64)
+    y = torch.randn(6, 5, 3, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y), batch_size=3, shuffle=False)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ekfac = EkfacIHVP(inf_model, loader, damping=0.1)
+    assert tuple(ekfac.factors.A[0].shape) == (5, 5)
+    assert tuple(ekfac.factors.G[0].shape) == (3, 3)
+
+    # Independent per-example oracle
+    direct_grads = _direct_per_example_param_grads_pytorch(model, [layer.weight, layer.bias], loss_fn, x, y)
+    q_a = ekfac.factors.Q_A[0].numpy()
+    q_g = ekfac.factors.Q_G[0].numpy()
+    lam_oracle = np.mean(
+        [(q_g.T @ np.concatenate([dw, db[:, None]], axis=1) @ q_a) ** 2 for dw, db in direct_grads],
+        axis=0,
+    ).reshape(-1)
+    np.testing.assert_allclose(ekfac.factors.Lambda_corrected[0].numpy(), lam_oracle, rtol=1e-10, atol=1e-10)
+
+    # Masked positions (last 2 tokens masked via sample_weight=0) must match unmasked 3-token prefix
+    mask = torch.tensor([[1.0, 1.0, 1.0, 0.0, 0.0]] * 6, dtype=torch.float64)
+    x_pad = x.clone()
+    x_pad[:, 3:, :] = 50.0  # Huge values on masked tokens must NOT pollute A
+    masked_loader = DataLoader(TensorDataset(x_pad, y, mask), batch_size=3, shuffle=False)
+    prefix_loader = DataLoader(TensorDataset(x[:, :3, :], y[:, :3, :]), batch_size=3, shuffle=False)
+
+    ek_masked = EkfacIHVP(inf_model, masked_loader, damping=0.1)
+    ek_prefix = EkfacIHVP(inf_model, prefix_loader, damping=0.1)
+    np.testing.assert_allclose(ek_masked.factors.A[0].numpy(), ek_prefix.factors.A[0].numpy(), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ek_masked.factors.G[0].numpy(), ek_prefix.factors.G[0].numpy(), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(
+        ek_masked.factors.Lambda_corrected[0].numpy(),
+        ek_prefix.factors.Lambda_corrected[0].numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+
+def test_two_location_scalar_conv_and_conv_validation_pytorch():
+    """Two-location scalar conv must yield EK-FAC Lambda_corrected == 4 (not 1) and reject invalid convs."""
+    conv = nn.Conv2d(1, 1, kernel_size=1, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        conv.weight.fill_(1.0)
+    model = nn.Sequential(conv)
+    # Linear loss sum(pred) -> dL/dz = 1 at both spatial locations
+    loss_fn = lambda pred, target: (pred - target)  # noqa: E731
+
+    x = torch.ones(1, 1, 1, 2, dtype=torch.float64)
+    y = torch.zeros(1, 1, 1, 2, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y), batch_size=1, shuffle=False)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ekfac = EkfacIHVP(inf_model, loader, damping=0.0)
+    np.testing.assert_allclose(ekfac.factors.A[0].numpy(), np.array([[1.0]]), atol=1e-12)
+    np.testing.assert_allclose(ekfac.factors.G[0].numpy(), np.array([[2.0]]), atol=1e-12)
+    np.testing.assert_allclose(ekfac.factors.Lambda_corrected[0].numpy(), np.array([4.0]), atol=1e-12)
+
+    # Unsupported Conv2d configurations must fail at boundary
+    bad_grouped = nn.Sequential(nn.Conv2d(2, 2, kernel_size=1, groups=2, dtype=torch.float64))
+    bad_model = InfluenceModel(bad_grouped, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    bad_loader = DataLoader(TensorDataset(torch.ones(2, 2, 3, 3, dtype=torch.float64), torch.zeros(2, 2, 3, 3, dtype=torch.float64)), batch_size=2)
+    with pytest.raises(ValueError, match="groups"):
+        KfacIHVP(bad_model, bad_loader, damping=1e-3)
+
+    bad_pad = nn.Sequential(nn.Conv2d(1, 1, kernel_size=3, padding=1, padding_mode="reflect", dtype=torch.float64))
+    bad_pad_model = InfluenceModel(bad_pad, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    bad_pad_loader = DataLoader(TensorDataset(torch.ones(2, 1, 4, 4, dtype=torch.float64), torch.zeros(2, 1, 4, 4, dtype=torch.float64)), batch_size=2)
+    with pytest.raises(ValueError, match="padding_mode"):
+        KfacIHVP(bad_pad_model, bad_pad_loader, damping=1e-3)
+
+    # padding='same' Conv2d with bias must match direct per-example parameter gradient oracle
+    torch.manual_seed(44)
+    same_conv = nn.Conv2d(2, 3, kernel_size=3, padding="same", bias=True, dtype=torch.float64)
+    same_model = nn.Sequential(same_conv)
+    x_c = torch.randn(4, 2, 5, 5, dtype=torch.float64)
+    y_c = torch.randn(4, 3, 5, 5, dtype=torch.float64)
+    same_loader = DataLoader(TensorDataset(x_c, y_c), batch_size=2, shuffle=False)
+    same_inf = InfluenceModel(same_model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    ek_same = EkfacIHVP(same_inf, same_loader, damping=0.1)
+    direct = _direct_per_example_param_grads_pytorch(same_model, [same_conv.weight, same_conv.bias], nn.MSELoss(reduction="none"), x_c, y_c)
+    q_a = ek_same.factors.Q_A[0].numpy()
+    q_g = ek_same.factors.Q_G[0].numpy()
+    lam_oracle = np.mean(
+        [(q_g.T @ np.concatenate([dw.reshape(3, -1), db[:, None]], axis=1) @ q_a) ** 2 for dw, db in direct],
+        axis=0,
+    ).reshape(-1)
+    np.testing.assert_allclose(ek_same.factors.Lambda_corrected[0].numpy(), lam_oracle, rtol=1e-10, atol=1e-10)
+
+
+def test_shared_module_called_twice_matches_oracle_pytorch():
+    """A module invoked twice per forward pass must pair each call and sum gradients per example."""
+    class SharedTwice(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared = nn.Linear(3, 3, bias=True, dtype=torch.float64)
+
+        def forward(self, x):
+            h = torch.tanh(self.shared(x))
+            return self.shared(h)
+
+    torch.manual_seed(55)
+    model = SharedTwice()
+    loss_fn = nn.MSELoss(reduction="none")
+    x = torch.randn(8, 3, dtype=torch.float64)
+    y = torch.randn(8, 3, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y), batch_size=4, shuffle=False)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ekfac = EkfacIHVP(inf_model, loader, damping=0.1)
+    direct = _direct_per_example_param_grads_pytorch(model, [model.shared.weight, model.shared.bias], loss_fn, x, y)
+    q_a = ekfac.factors.Q_A[0].numpy()
+    q_g = ekfac.factors.Q_G[0].numpy()
+    lam_oracle = np.mean(
+        [(q_g.T @ np.concatenate([dw, db[:, None]], axis=1) @ q_a) ** 2 for dw, db in direct],
+        axis=0,
+    ).reshape(-1)
+    np.testing.assert_allclose(ekfac.factors.Lambda_corrected[0].numpy(), lam_oracle, rtol=1e-10, atol=1e-10)
+
+
+def test_pytorch_factors_detached_from_autograd_graph():
+    """Retained factors, eigendecompositions, and IHVP outputs must not retain autograd graphs."""
+    model = _make_nonlinear_mlp(seed=66)
+    loss_fn = nn.MSELoss(reduction="none")
+    loader = _make_dataset(n_samples=20, n_features=4, n_outputs=2, seed=66, batch_size=2)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ekfac = EkfacIHVP(inf_model, loader, damping=1e-2)
+    for info in ekfac.layer_map.layers_info:
+        idx = info.layer_idx
+        for tensor in (
+            ekfac.factors.A[idx],
+            ekfac.factors.G[idx],
+            ekfac.factors.Q_A[idx],
+            ekfac.factors.Q_G[idx],
+            ekfac.factors.Lambda_corrected[idx],
+        ):
+            assert tensor.requires_grad is False
+            assert tensor.grad_fn is None
+
+    v = torch.randn(3, inf_model.nb_params, dtype=torch.float64)
+    out = ekfac.precondition_gradient(v)
+    assert out.requires_grad is False
+    assert out.grad_fn is None
+
+
+def test_true_fisher_analytic_gaussian_and_categorical_pytorch():
+    """True Fisher must match analytic Gaussian (0.5*sum(sq)) and enumerated Categorical Fisher."""
+    # 1. Analytic Gaussian Fisher: G -> I_d
+    torch.manual_seed(77)
+    lin = nn.Linear(3, 2, bias=False, dtype=torch.float64)
+    model_reg = nn.Sequential(lin)
+    x_reg = torch.randn(4000, 3, dtype=torch.float64)
+    y_reg = torch.randn(4000, 2, dtype=torch.float64)
+    loader_reg = DataLoader(TensorDataset(x_reg, y_reg), batch_size=500, shuffle=False)
+    inf_reg = InfluenceModel(model_reg, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    kfac_reg = KfacIHVP(inf_reg, loader_reg, damping=1e-3, fisher_type="true")
+    np.testing.assert_allclose(kfac_reg.factors.G[0].numpy(), np.eye(2), atol=0.08)
+
+    # 2. Enumerated Categorical Fisher: G -> E[diag(p) - p p^T]
+    torch.manual_seed(78)
+    clf = nn.Linear(3, 3, bias=True, dtype=torch.float64)
+    model_clf = nn.Sequential(clf)
+    x_base = torch.randn(4, 3, dtype=torch.float64)
+    x_rep = x_base.repeat(1000, 1)
+    y_rep = torch.zeros(4000, dtype=torch.long)
+    loader_clf = DataLoader(TensorDataset(x_rep, y_rep), batch_size=500, shuffle=False)
+    inf_clf = InfluenceModel(model_clf, start_layer=0, last_layer=-1, loss_function=nn.CrossEntropyLoss(reduction="none"))
+    kfac_clf = KfacIHVP(inf_clf, loader_clf, damping=1e-3, fisher_type="true")
+
+    with torch.no_grad():
+        probs = torch.softmax(clf(x_base), dim=-1).numpy()
+    G_exact = np.mean([np.diag(p) - np.outer(p, p) for p in probs], axis=0)
+    np.testing.assert_allclose(kfac_clf.factors.G[0].numpy(), G_exact, atol=0.03)
+
+    # 3. Unsupported losses must raise instead of falling back silently
+    inf_l1 = InfluenceModel(model_reg, start_layer=0, last_layer=-1, loss_function=nn.L1Loss(reduction="none"))
+    with pytest.raises(ValueError, match="fisher_type='true'"):
+        KfacIHVP(inf_l1, loader_reg, fisher_type="true")
+
+    inf_smooth = InfluenceModel(
+        model_clf, start_layer=0, last_layer=-1, loss_function=nn.CrossEntropyLoss(reduction="none", label_smoothing=0.1)
+    )
+    with pytest.raises(ValueError, match="label_smoothing"):
+        KfacIHVP(inf_smooth, loader_clf, fisher_type="true")
+
+
+def test_ekfac_relative_damping_and_singular_block_pytorch():
+    """Verify default scalar damping, relative 0.1*mean(Lambda_l) damping, and singular-block handling."""
+    torch.manual_seed(88)
+    l1 = nn.Linear(3, 2, bias=False, dtype=torch.float64)
+    l2 = nn.Linear(2, 2, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        l1.weight.mul_(50.0)
+        l2.weight.mul_(0.05)
+    model = nn.Sequential(l1, l2)
+    x = torch.randn(12, 3, dtype=torch.float64)
+    y = torch.randn(12, 2, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y), batch_size=4, shuffle=False)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+
+    # Defaults remain empirical Fisher and scalar damping=1e-4
+    ek_default = EkfacIHVP(inf_model, loader)
+    assert ek_default.fisher_type == "empirical"
+    assert ek_default.damping_mode == "scalar"
+    assert ek_default.damping == pytest.approx(1e-4)
+
+    # Relative damping lambda_l = 0.1 * mean(Lambda_l)
+    ek_rel = EkfacIHVP(inf_model, loader, damping_mode="relative")
+    assert ek_rel.damping == pytest.approx(0.1)
+    v = torch.randn(2, inf_model.nb_params, dtype=torch.float64)
+    out_rel = ek_rel.precondition_gradient(v).detach().numpy()
+
+    for info in ek_rel.layer_map.layers_info:
+        idx = info.layer_idx
+        lam = ek_rel.factors.Lambda_corrected[idx].numpy()
+        expected_lam_l = 0.1 * np.mean(lam)
+        assert float(ek_rel.layer_damping[idx].numpy()) == pytest.approx(expected_lam_l, rel=1e-12)
+        q_a = ek_rel.factors.Q_A[idx].numpy()
+        q_g = ek_rel.factors.Q_G[idx].numpy()
+        Q_kron = np.kron(q_g, q_a)
+        block = Q_kron @ np.diag(lam + expected_lam_l) @ Q_kron.T
+        v_slice = v[:, info.weight_flat_start:info.weight_flat_end].numpy().T
+        np.testing.assert_allclose(
+            out_rel[info.weight_flat_start:info.weight_flat_end],
+            np.linalg.solve(block, v_slice),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+    # Singular zero-curvature block under relative damping
+    with torch.no_grad():
+        l2.weight.zero_()
+    ek_zero = EkfacIHVP(inf_model, loader, damping_mode="relative", singular_block_policy="zero")
+    out_zero = ek_zero.precondition_gradient(v).detach().numpy()
+    assert np.all(np.isfinite(out_zero))
+    # First layer has zero gradient -> zero curvature -> zeroed by pseudoinverse policy
+    np.testing.assert_allclose(out_zero[:6], 0.0, atol=1e-12)
+
+    with pytest.raises(ValueError, match="Singular curvature block"):
+        EkfacIHVP(inf_model, loader, damping_mode="relative", singular_block_policy="raise")
+
+
+def test_checkpoint_schema_v1_rejected_pytorch(tmp_path):
+    """Pre-fix schema v1 checkpoints must be rejected instead of silently reused."""
+    import json
+
+    model = _make_simple_mlp(seed=99)
+    loader = _make_dataset(n_samples=8, n_features=4, n_outputs=2, seed=99, batch_size=4)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+
+    ckpt_dir = tmp_path / "old_v1_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "metadata.json").write_text(json.dumps({"schema_version": 1, "method": "kfac"}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="schema version"):
+        KfacIHVP(inf_model, loader, factors_path=str(ckpt_dir))

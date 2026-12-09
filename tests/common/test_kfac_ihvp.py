@@ -1105,3 +1105,394 @@ def test_ekfac_disk_offload_matches_baseline(seed, tmp_path):
             rtol=1e-6,
             atol=1e-8,
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. Independent-oracle merge-gate tests (Phases 1 & 2)
+# ---------------------------------------------------------------------------
+
+def _direct_per_example_param_grads_tf(model, weights, loss_fn, x_all, y_all):
+    """Differentiate each example directly wrt *weights* (independent oracle)."""
+    per_example = []
+    for i in range(int(x_all.shape[0])):
+        with tf.GradientTape() as tape:
+            pred = model(x_all[i:i + 1], training=False)
+            loss = tf.reduce_sum(loss_fn(y_all[i:i + 1], pred))
+        grads = tape.gradient(loss, weights)
+        per_example.append([g.numpy() for g in grads])
+    return per_example
+
+
+def test_biased_multi_output_dense_matches_independent_dense_oracle_tf():
+    """K-FAC and EK-FAC must match dense solves on a biased multi-output Keras Dense layer."""
+    tf.random.set_seed(17)
+    dense = Dense(3, use_bias=True, dtype=tf.float64)
+    model = Sequential([Input(shape=(4,), dtype=tf.float64), dense])
+    loss_fn = MeanSquaredError(reduction=Reduction.NONE)
+
+    x = tf.random.normal((10, 4), dtype=tf.float64)
+    y = tf.random.normal((10, 3), dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(5)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    damping = 0.25
+    kfac = KfacIHVP(inf_model, ds, damping=damping, fisher_type="empirical")
+    ekfac = EkfacIHVP(inf_model, ds, damping=damping, fisher_type="empirical")
+
+    # Independent oracle in TF flat order: (n_in + 1, n_out) row-major -> vec([K; b^T])
+    x_np = x.numpy()
+    x_aug = np.concatenate([x_np, np.ones((x_np.shape[0], 1), dtype=np.float64)], axis=1)
+    preds = model(x, training=False).numpy()
+    deltas = (2.0 / 3.0) * (preds - y.numpy())  # Keras MSE averages over last axis (3)
+
+    A_oracle = (x_aug.T @ x_aug) / x_np.shape[0]
+    G_oracle = (deltas.T @ deltas) / x_np.shape[0]
+    _, q_a_oracle = np.linalg.eigh(A_oracle)
+    _, q_g_oracle = np.linalg.eigh(G_oracle)
+
+    direct_grads = _direct_per_example_param_grads_tf(model, [dense.kernel, dense.bias], loss_fn, x, y)
+    # In TF, M_tf = [dK; db^T] of shape (n_in_eff, n_out), so M = M_tf^T of shape (n_out, n_in_eff)
+    m_list = [np.concatenate([dk, db[None, :]], axis=0).T for dk, db in direct_grads]
+    lam_ekfac_oracle = np.mean([(q_g_oracle.T @ m @ q_a_oracle) ** 2 for m in m_list], axis=0)
+
+    # In TF flat order (n_in_eff, n_out), F_flat = A kron G!
+    F_kfac_flat = np.kron(A_oracle, G_oracle)
+    Q_kron_tf = np.kron(q_a_oracle, q_g_oracle)
+    lam_tf_order = lam_ekfac_oracle.T.reshape(-1)
+    F_ekfac_flat = Q_kron_tf @ np.diag(lam_tf_order) @ Q_kron_tf.T
+
+    v = tf.random.normal((4, 15), dtype=tf.float64)
+    v_np = v.numpy()
+
+    kfac_out = kfac.precondition_gradient(v).numpy()
+    ekfac_out = ekfac.precondition_gradient(v).numpy()
+
+    kfac_expected = np.linalg.solve(F_kfac_flat + damping * np.eye(15), v_np.T)
+    ekfac_expected = np.linalg.solve(F_ekfac_flat + damping * np.eye(15), v_np.T)
+
+    np.testing.assert_allclose(kfac_out, kfac_expected, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ekfac_out, ekfac_expected, rtol=1e-10, atol=1e-10)
+
+
+def test_frozen_unwatched_bias_tf():
+    """Unwatched bias must be excluded from A; bias-only selection must raise."""
+    from deel.influenciae.common import BaseInfluenceModel
+
+    tf.random.set_seed(21)
+    dense = Dense(3, use_bias=True, dtype=tf.float64)
+    model = Sequential([Input(shape=(4,), dtype=tf.float64), dense])
+    loss_fn = MeanSquaredError(reduction=Reduction.NONE)
+
+    x = tf.random.normal((8, 4), dtype=tf.float64)
+    y = tf.random.normal((8, 3), dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(4)
+
+    kernel_only = BaseInfluenceModel(model, weights_to_watch=[dense.kernel], loss_function=loss_fn)
+    kfac = KfacIHVP(kernel_only, ds, damping=0.1)
+    assert kfac.layer_map.layers_info[0].has_bias is False
+    assert tuple(kfac.factors.A[0].shape) == (4, 4)
+
+    v = tf.random.normal((2, 12), dtype=tf.float64)
+    out = kfac.precondition_gradient(v).numpy()
+    F_oracle = np.kron(kfac.factors.A[0].numpy(), kfac.factors.G[0].numpy())
+    expected = np.linalg.solve(F_oracle + 0.1 * np.eye(12), v.numpy().T)
+    np.testing.assert_allclose(out, expected, rtol=1e-10, atol=1e-10)
+
+    bias_only = BaseInfluenceModel(model, weights_to_watch=[dense.bias], loss_function=loss_fn)
+    with pytest.raises(ValueError, match="watched bias"):
+        LayerParameterMap(bias_only, bias_only.backend)
+
+
+def test_keras_fused_vs_separate_activations_match_tf():
+    """Dense and Conv2D with inline activation must produce identical factors to separate Activation."""
+    from tensorflow.keras.layers import Activation, Conv2D, Flatten
+
+    tf.random.set_seed(33)
+    # 1. Dense with inline tanh vs separate Activation('tanh')
+    fused_dense = Sequential([
+        Input(shape=(4,), dtype=tf.float64),
+        Dense(5, activation="tanh", use_bias=True, dtype=tf.float64),
+        Dense(2, use_bias=True, dtype=tf.float64),
+    ])
+    sep_dense = Sequential([
+        Input(shape=(4,), dtype=tf.float64),
+        Dense(5, activation=None, use_bias=True, dtype=tf.float64),
+        Activation("tanh", dtype=tf.float64),
+        Dense(2, use_bias=True, dtype=tf.float64),
+    ])
+    sep_dense.set_weights(fused_dense.get_weights())
+
+    x = tf.random.normal((10, 4), dtype=tf.float64)
+    y = tf.random.normal((10, 2), dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(5)
+    loss_fn = MeanSquaredError(reduction=Reduction.NONE)
+
+    inf_fused = InfluenceModel(fused_dense, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    inf_sep = InfluenceModel(sep_dense, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ek_fused = EkfacIHVP(inf_fused, ds, damping=0.1)
+    ek_sep = EkfacIHVP(inf_sep, ds, damping=0.1)
+
+    v = tf.random.normal((3, inf_fused.nb_params), dtype=tf.float64)
+    np.testing.assert_allclose(
+        ek_fused.precondition_gradient(v).numpy(),
+        ek_sep.precondition_gradient(v).numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    # 2. Conv2D with inline relu vs separate Activation('relu')
+    fused_conv = Sequential([
+        Input(shape=(5, 5, 2), dtype=tf.float64),
+        Conv2D(3, 3, activation="relu", use_bias=True, dtype=tf.float64),
+        Flatten(dtype=tf.float64),
+        Dense(2, use_bias=True, dtype=tf.float64),
+    ])
+    sep_conv = Sequential([
+        Input(shape=(5, 5, 2), dtype=tf.float64),
+        Conv2D(3, 3, activation=None, use_bias=True, dtype=tf.float64),
+        Activation("relu", dtype=tf.float64),
+        Flatten(dtype=tf.float64),
+        Dense(2, use_bias=True, dtype=tf.float64),
+    ])
+    sep_conv.set_weights(fused_conv.get_weights())
+
+    x_c = tf.random.normal((6, 5, 5, 2), dtype=tf.float64)
+    y_c = tf.random.normal((6, 2), dtype=tf.float64)
+    ds_c = tf.data.Dataset.from_tensor_slices((x_c, y_c)).batch(3)
+
+    inf_fc = InfluenceModel(fused_conv, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    inf_sc = InfluenceModel(sep_conv, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    ek_fc = EkfacIHVP(inf_fc, ds_c, damping=0.1)
+    ek_sc = EkfacIHVP(inf_sc, ds_c, damping=0.1)
+
+    v_c = tf.random.normal((2, inf_fc.nb_params), dtype=tf.float64)
+    np.testing.assert_allclose(
+        ek_fc.precondition_gradient(v_c).numpy(),
+        ek_sc.precondition_gradient(v_c).numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+
+def test_sequence_dense_and_masked_positions_tf():
+    """3-D sequence Dense must tie factors to kernel dims, include cross-terms, and honor masks."""
+    tf.random.set_seed(41)
+    dense = Dense(3, use_bias=True, dtype=tf.float64)
+    model = Sequential([Input(shape=(5, 4), dtype=tf.float64), dense])
+    loss_fn = MeanSquaredError(reduction=Reduction.NONE)
+
+    x = tf.random.normal((6, 5, 4), dtype=tf.float64)
+    y = tf.random.normal((6, 5, 3), dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(3)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ekfac = EkfacIHVP(inf_model, ds, damping=0.1)
+    assert tuple(ekfac.factors.A[0].shape) == (5, 5)
+    assert tuple(ekfac.factors.G[0].shape) == (3, 3)
+
+    direct = _direct_per_example_param_grads_tf(model, [dense.kernel, dense.bias], loss_fn, x, y)
+    q_a = ekfac.factors.Q_A[0].numpy()
+    q_g = ekfac.factors.Q_G[0].numpy()
+    lam_oracle = np.mean(
+        [(q_g.T @ np.concatenate([dk, db[None, :]], axis=0).T @ q_a) ** 2 for dk, db in direct],
+        axis=0,
+    ).reshape(-1)
+    np.testing.assert_allclose(ekfac.factors.Lambda_corrected[0].numpy(), lam_oracle, rtol=1e-10, atol=1e-10)
+
+    # Mask last 2 tokens via sample_weight=0
+    mask = tf.constant([[1.0, 1.0, 1.0, 0.0, 0.0]] * 6, dtype=tf.float64)
+    x_pad = tf.concat([x[:, :3, :], tf.fill((6, 2, 4), tf.cast(50.0, tf.float64))], axis=1)
+    masked_ds = tf.data.Dataset.from_tensor_slices((x_pad, y, mask)).batch(3)
+
+    dense_prefix = Dense(3, use_bias=True, dtype=tf.float64)
+    model_prefix = Sequential([Input(shape=(3, 4), dtype=tf.float64), dense_prefix])
+    model_prefix.set_weights(model.get_weights())
+    prefix_ds = tf.data.Dataset.from_tensor_slices((x[:, :3, :], y[:, :3, :])).batch(3)
+    inf_prefix = InfluenceModel(model_prefix, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ek_masked = EkfacIHVP(inf_model, masked_ds, damping=0.1)
+    ek_prefix = EkfacIHVP(inf_prefix, prefix_ds, damping=0.1)
+    np.testing.assert_allclose(ek_masked.factors.A[0].numpy(), ek_prefix.factors.A[0].numpy(), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(ek_masked.factors.G[0].numpy(), ek_prefix.factors.G[0].numpy(), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(
+        ek_masked.factors.Lambda_corrected[0].numpy(),
+        ek_prefix.factors.Lambda_corrected[0].numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+
+def test_two_location_scalar_conv_and_conv_validation_tf():
+    """Two-location scalar Conv2D must yield EK-FAC Lambda_corrected == 4 (not 1) and reject invalid convs."""
+    from tensorflow.keras.layers import Conv2D
+
+    conv = Conv2D(1, 1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)
+    model = Sequential([Input(shape=(1, 2, 1), dtype=tf.float64), conv])
+    loss_fn = lambda y_true, y_pred: (y_pred - y_true)  # noqa: E731
+
+    x = tf.ones((1, 1, 2, 1), dtype=tf.float64)
+    y = tf.zeros((1, 1, 2, 1), dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(1)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ekfac = EkfacIHVP(inf_model, ds, damping=0.0)
+    np.testing.assert_allclose(ekfac.factors.A[0].numpy(), np.array([[1.0]]), atol=1e-12)
+    np.testing.assert_allclose(ekfac.factors.G[0].numpy(), np.array([[2.0]]), atol=1e-12)
+    np.testing.assert_allclose(ekfac.factors.Lambda_corrected[0].numpy(), np.array([4.0]), atol=1e-12)
+
+    # Unsupported Conv2D configurations must raise clearly
+    bad_grouped = Sequential([Input(shape=(3, 3, 2), dtype=tf.float64), Conv2D(2, 1, groups=2, dtype=tf.float64)])
+    bad_inf = InfluenceModel(bad_grouped, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+    bad_ds = tf.data.Dataset.from_tensor_slices((tf.ones((2, 3, 3, 2), dtype=tf.float64), tf.zeros((2, 3, 3, 2), dtype=tf.float64))).batch(2)
+    with pytest.raises(ValueError, match="groups"):
+        KfacIHVP(bad_inf, bad_ds, damping=1e-3)
+
+    # Dilated Conv2D with bias must match direct per-example gradient oracle
+    tf.random.set_seed(45)
+    dil_conv = Conv2D(3, 3, padding="same", dilation_rate=(2, 2), use_bias=True, dtype=tf.float64)
+    dil_model = Sequential([Input(shape=(6, 6, 2), dtype=tf.float64), dil_conv])
+    x_d = tf.random.normal((4, 6, 6, 2), dtype=tf.float64)
+    y_d = tf.random.normal((4, 6, 6, 3), dtype=tf.float64)
+    dil_ds = tf.data.Dataset.from_tensor_slices((x_d, y_d)).batch(2)
+    dil_inf = InfluenceModel(dil_model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+    ek_dil = EkfacIHVP(dil_inf, dil_ds, damping=0.1)
+    direct = _direct_per_example_param_grads_tf(dil_model, [dil_conv.kernel, dil_conv.bias], MeanSquaredError(reduction=Reduction.NONE), x_d, y_d)
+    q_a = ek_dil.factors.Q_A[0].numpy()
+    q_g = ek_dil.factors.Q_G[0].numpy()
+    lam_oracle = np.mean(
+        [(q_g.T @ np.concatenate([dk.reshape(-1, 3), db[None, :]], axis=0).T @ q_a) ** 2 for dk, db in direct],
+        axis=0,
+    ).reshape(-1)
+    np.testing.assert_allclose(ek_dil.factors.Lambda_corrected[0].numpy(), lam_oracle, rtol=1e-10, atol=1e-10)
+
+
+def test_shared_layer_called_twice_matches_oracle_tf():
+    """A Keras layer called twice in one forward pass must pair calls and match per-example oracle."""
+    tf.random.set_seed(55)
+    inp = Input(shape=(3,), dtype=tf.float64)
+    shared = Dense(3, activation="tanh", use_bias=True, dtype=tf.float64, name="shared_dense")
+    out = shared(shared(inp))
+    model = tf.keras.Model(inputs=inp, outputs=out)
+    loss_fn = MeanSquaredError(reduction=Reduction.NONE)
+
+    x = tf.random.normal((8, 3), dtype=tf.float64)
+    y = tf.random.normal((8, 3), dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(4)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ekfac = EkfacIHVP(inf_model, ds, damping=0.1)
+    layer_idx = ekfac.layer_map.layers_info[0].layer_idx
+    direct = _direct_per_example_param_grads_tf(model, [shared.kernel, shared.bias], loss_fn, x, y)
+    q_a = ekfac.factors.Q_A[layer_idx].numpy()
+    q_g = ekfac.factors.Q_G[layer_idx].numpy()
+    lam_oracle = np.mean(
+        [(q_g.T @ np.concatenate([dk, db[None, :]], axis=0).T @ q_a) ** 2 for dk, db in direct],
+        axis=0,
+    ).reshape(-1)
+    np.testing.assert_allclose(ekfac.factors.Lambda_corrected[layer_idx].numpy(), lam_oracle, rtol=1e-10, atol=1e-10)
+
+
+def test_true_fisher_analytic_gaussian_and_categorical_tf():
+    """True Fisher must match analytic Gaussian (0.5*sum(sq)) and enumerated Categorical Fisher."""
+    from tensorflow.keras.losses import Huber, SparseCategoricalCrossentropy
+
+    tf.random.set_seed(77)
+    model_reg = Sequential([Input(shape=(3,), dtype=tf.float64), Dense(2, use_bias=False, dtype=tf.float64)])
+    x_reg = tf.random.normal((4000, 3), dtype=tf.float64)
+    y_reg = tf.random.normal((4000, 2), dtype=tf.float64)
+    ds_reg = tf.data.Dataset.from_tensor_slices((x_reg, y_reg)).batch(500)
+    inf_reg = InfluenceModel(model_reg, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+    kfac_reg = KfacIHVP(inf_reg, ds_reg, damping=1e-3, fisher_type="true")
+    np.testing.assert_allclose(kfac_reg.factors.G[0].numpy(), np.eye(2), atol=0.08)
+
+    tf.random.set_seed(78)
+    model_clf = Sequential([Input(shape=(3,), dtype=tf.float64), Dense(3, use_bias=True, dtype=tf.float64)])
+    x_base = tf.random.normal((4, 3), dtype=tf.float64)
+    x_rep = tf.tile(x_base, [1000, 1])
+    y_rep = tf.zeros((4000,), dtype=tf.int32)
+    ds_clf = tf.data.Dataset.from_tensor_slices((x_rep, y_rep)).batch(500)
+    inf_clf = InfluenceModel(
+        model_clf,
+        start_layer=0,
+        last_layer=-1,
+        loss_function=SparseCategoricalCrossentropy(from_logits=True, reduction=Reduction.NONE),
+    )
+    kfac_clf = KfacIHVP(inf_clf, ds_clf, damping=1e-3, fisher_type="true")
+    probs = tf.nn.softmax(model_clf(x_base, training=False), axis=-1).numpy()
+    G_exact = np.mean([np.diag(p) - np.outer(p, p) for p in probs], axis=0)
+    np.testing.assert_allclose(kfac_clf.factors.G[0].numpy(), G_exact, atol=0.03)
+
+    # Unsupported loss must raise ValueError instead of falling back silently
+    inf_huber = InfluenceModel(model_reg, start_layer=0, last_layer=-1, loss_function=Huber(reduction=Reduction.NONE))
+    with pytest.raises(ValueError, match="fisher_type='true'"):
+        KfacIHVP(inf_huber, ds_reg, fisher_type="true")
+
+
+def test_ekfac_relative_damping_and_singular_block_tf():
+    """Verify default scalar damping, relative 0.1*mean(Lambda_l) damping, and singular-block handling."""
+    tf.random.set_seed(88)
+    d1 = Dense(2, use_bias=False, dtype=tf.float64)
+    d2 = Dense(2, use_bias=False, dtype=tf.float64)
+    model = Sequential([Input(shape=(3,), dtype=tf.float64), d1, d2])
+    d1.set_weights([d1.get_weights()[0] * 50.0])
+    d2.set_weights([d2.get_weights()[0] * 0.05])
+
+    x = tf.random.normal((12, 3), dtype=tf.float64)
+    y = tf.random.normal((12, 2), dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(4)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+
+    ek_default = EkfacIHVP(inf_model, ds)
+    assert ek_default.fisher_type == "empirical"
+    assert ek_default.damping_mode == "scalar"
+    assert ek_default.damping == pytest.approx(1e-4)
+
+    ek_rel = EkfacIHVP(inf_model, ds, damping_mode="relative")
+    assert ek_rel.damping == pytest.approx(0.1)
+    v = tf.random.normal((2, inf_model.nb_params), dtype=tf.float64)
+    out_rel = ek_rel.precondition_gradient(v).numpy()
+
+    for info in ek_rel.layer_map.layers_info:
+        idx = info.layer_idx
+        lam = ek_rel.factors.Lambda_corrected[idx].numpy()
+        expected_lam_l = 0.1 * np.mean(lam)
+        assert float(ek_rel.layer_damping[idx].numpy()) == pytest.approx(expected_lam_l, rel=1e-12)
+        q_a = ek_rel.factors.Q_A[idx].numpy()
+        q_g = ek_rel.factors.Q_G[idx].numpy()
+        Q_kron_tf = np.kron(q_a, q_g)
+        lam_tf_order = lam.reshape(info.n_out, info.n_in_eff).T.reshape(-1)
+        block = Q_kron_tf @ np.diag(lam_tf_order + expected_lam_l) @ Q_kron_tf.T
+        v_slice = v[:, info.weight_flat_start:info.weight_flat_end].numpy().T
+        np.testing.assert_allclose(
+            out_rel[info.weight_flat_start:info.weight_flat_end],
+            np.linalg.solve(block, v_slice),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+    # Singular zero-curvature block
+    d2.set_weights([np.zeros_like(d2.get_weights()[0])])
+    ek_zero = EkfacIHVP(inf_model, ds, damping_mode="relative", singular_block_policy="zero")
+    out_zero = ek_zero.precondition_gradient(v).numpy()
+    assert np.all(np.isfinite(out_zero))
+    np.testing.assert_allclose(out_zero[:6], 0.0, atol=1e-12)
+
+    with pytest.raises(ValueError, match="Singular curvature block"):
+        EkfacIHVP(inf_model, ds, damping_mode="relative", singular_block_policy="raise")
+
+
+def test_checkpoint_schema_v1_rejected_tf(tmp_path):
+    """Pre-fix schema v1 checkpoints must be rejected instead of silently reused."""
+    import json
+
+    model = _make_simple_mlp(seed=99)
+    ds = _make_dataset(n_samples=8, n_features=4, n_outputs=2, seed=99, batch_size=4)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+
+    ckpt_dir = tmp_path / "old_v1_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "metadata.json").write_text(json.dumps({"schema_version": 1, "method": "kfac"}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="schema version"):
+        KfacIHVP(inf_model, ds, factors_path=str(ckpt_dir))
