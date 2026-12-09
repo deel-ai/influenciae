@@ -344,3 +344,210 @@ def test_raises_when_ihvp_not_supported():
     calc = FirstOrderInfluenceCalculator(influence_model, train_loader, cgd)
     with pytest.raises(ValueError, match="does not support query-side preconditioning"):
         list(calc.estimate_influence_values_query_batched(test_loader, train_loader))
+
+
+# ---------------------------------------------------------------------------
+# Merge Gates 3 & 4: tail batches, SVD dtype, instrumentation, streaming & memory
+# ---------------------------------------------------------------------------
+
+def test_tail_batches_with_data_partitions_and_accumulation_pytorch():
+    """Uneven training and query tail batches with accumulation and data partitions."""
+    set_seed(11)
+    model = nn.Sequential(nn.Linear(4, 3, bias=True), nn.Linear(3, 2, bias=True))
+    loss_fn = nn.MSELoss(reduction="none")
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    gen = torch.Generator().manual_seed(12)
+    x_train = torch.randn(11, 4, generator=gen)  # 4, 4, 3
+    y_train = torch.randn(11, 2, generator=gen)
+    x_test = torch.randn(5, 4, generator=gen)    # 2, 2, 1
+    y_test = torch.randn(5, 2, generator=gen)
+
+    train_loader = DataLoader(TensorDataset(x_train, y_train), batch_size=4, shuffle=False)
+    test_loader = DataLoader(TensorDataset(x_test, y_test), batch_size=2, shuffle=False)
+
+    ihvp = EkfacIHVP(inf_model, train_loader, damping=1e-2)
+    calc = FirstOrderInfluenceCalculator(inf_model, train_loader, ihvp, normalize=False)
+
+    standard = _collect_standard_scores(calc, test_loader, train_loader)
+    cfg = QueryBatchingConfig(query_gradient_accumulation_steps=2, score_data_partitions=2)
+    query_scores = _collect_public_query_mode_scores(calc, test_loader, train_loader, cfg)
+    np.testing.assert_allclose(query_scores, standard, atol=1e-4)
+
+    # Also verify disk-backed nested storage matches memory storage
+    cfg_disk = QueryBatchingConfig(
+        query_gradient_accumulation_steps=2,
+        score_data_partitions=2,
+        nested_score_storage="disk",
+    )
+    disk_scores = _collect_public_query_mode_scores(calc, test_loader, train_loader, cfg_disk)
+    np.testing.assert_allclose(disk_scores, standard, atol=1e-4)
+
+
+def test_svd_dtype_upcast_and_rank_saturation_pytorch():
+    """query_gradient_svd_dtype must factorize in float64, cast back to float32, and match dense at full rank."""
+    # Global low-rank (ExactIHVP)
+    calc_exact, train_loader, test_loader = _make_calc(normalize=False)
+    dense_exact = _collect_query_batched_scores(calc_exact, test_loader, train_loader)
+    cfg_global = QueryBatchingConfig(query_gradient_low_rank=10, query_gradient_svd_dtype=torch.float64)
+    lowrank_exact = _collect_query_batched_scores(calc_exact, test_loader, train_loader, cfg_global)
+    np.testing.assert_allclose(lowrank_exact, dense_exact, atol=1e-4)
+
+    # Check returned score tensor stays float32
+    _, first_scores_ds = next(iter(calc_exact.estimate_influence_values_query_batched(test_loader, train_loader, cfg_global)))
+    _, first_score_tensor = next(iter(first_scores_ds))
+    assert first_score_tensor.dtype == torch.float32
+
+    # Per-module low-rank (EkfacIHVP)
+    calc_ek, train_loader_f, test_loader_f = _make_factorized_calc(EkfacIHVP, normalize=False)
+    dense_ek = _collect_query_batched_scores(calc_ek, test_loader_f, train_loader_f)
+    cfg_mod = QueryBatchingConfig(query_gradient_low_rank=10, query_gradient_svd_dtype=torch.float64)
+    lowrank_ek = _collect_query_batched_scores(calc_ek, test_loader_f, train_loader_f, cfg_mod)
+    np.testing.assert_allclose(lowrank_ek, dense_ek, atol=1e-4)
+
+    _, first_scores_ds_m = next(iter(calc_ek.estimate_influence_values_query_batched(test_loader_f, train_loader_f, cfg_mod)))
+    _, first_score_tensor_m = next(iter(first_scores_ds_m))
+    assert first_score_tensor_m.dtype == torch.float32
+
+
+def test_single_ihvp_per_query_and_single_train_grad_for_normalized_pytorch(monkeypatch):
+    """Verify 1 IHVP per query batch, gradient reuse across query group, and no double train grad under normalize=True."""
+    calc, train_loader, test_loader = _make_factorized_calc(EkfacIHVP, normalize=True)
+    standard = _collect_standard_scores(calc, test_loader, train_loader)
+
+    # Count IHVP calls during query preconditioning and batch_jacobian calls during training scan
+    ihvp_flat_calls = 0
+    ihvp_mod_calls = 0
+    jac_calls = 0
+
+    orig_flat = calc.ihvp_calculator.precondition_gradient
+    orig_mod = calc.ihvp_calculator.precondition_gradient_per_module
+    orig_jac = calc.model.batch_jacobian_tensor
+
+    def spy_flat(*args, **kwargs):
+        nonlocal ihvp_flat_calls
+        ihvp_flat_calls += 1
+        return orig_flat(*args, **kwargs)
+
+    def spy_mod(*args, **kwargs):
+        nonlocal ihvp_mod_calls
+        ihvp_mod_calls += 1
+        return orig_mod(*args, **kwargs)
+
+    def spy_jac(*args, **kwargs):
+        nonlocal jac_calls
+        jac_calls += 1
+        return orig_jac(*args, **kwargs)
+
+    monkeypatch.setattr(calc.ihvp_calculator, "precondition_gradient", spy_flat)
+    monkeypatch.setattr(calc.ihvp_calculator, "precondition_gradient_per_module", spy_mod)
+    monkeypatch.setattr(calc.model, "batch_jacobian_tensor", spy_jac)
+
+    # 2 test batches (size 3 each), 4 train batches (size 6 each), accumulated into 1 query group
+    cfg = QueryBatchingConfig(query_gradient_low_rank=10, query_gradient_accumulation_steps=2)
+    streamed_scores = []
+    for _q_batches, _t_batch, s in calc.stream_influence_values_query_batched(test_loader, train_loader, cfg):
+        streamed_scores.append(s.detach().cpu().numpy())
+    full_streamed = np.concatenate(streamed_scores, axis=1)
+    np.testing.assert_allclose(full_streamed, standard, atol=1e-4)
+
+    # 2 query batches -> exactly 2 per-module IHVP calls and 0 flat IHVP calls!
+    assert ihvp_flat_calls == 0
+    assert ihvp_mod_calls == 2
+    # 2 query batches + 4 train batches (1 scan for the accumulated group, NOT 2x for normalize!) = 6
+    assert jac_calls == 2 + 4
+
+
+def test_module_partitioning_avoids_full_jacobian_allocation_pytorch(monkeypatch):
+    """score_module_partitions > 1 must call compute_jacobian on weight subsets, never full batch_jacobian_tensor."""
+    set_seed(0)
+    model = nn.Sequential(nn.Linear(4, 3, bias=True), nn.Linear(3, 2, bias=True))
+    loss_fn = nn.MSELoss(reduction="none")
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    gen = torch.Generator().manual_seed(4)
+    train_loader = DataLoader(TensorDataset(torch.randn(24, 4, generator=gen), torch.randn(24, 2, generator=gen)), batch_size=6)
+    test_loader = DataLoader(TensorDataset(torch.randn(6, 4, generator=gen), torch.randn(6, 2, generator=gen)), batch_size=3)
+    ihvp = EkfacIHVP(inf_model, train_loader, damping=1e-3)
+    calc = FirstOrderInfluenceCalculator(inf_model, train_loader, ihvp, normalize=True)
+
+    baseline = _collect_query_batched_scores(calc, test_loader, train_loader)
+
+    subset_weight_counts = []
+    orig_compute_jac = calc._backend.compute_jacobian
+
+    def spy_compute_jac(model, weights, *args, **kwargs):
+        subset_weight_counts.append(len(weights))
+        return orig_compute_jac(model, weights, *args, **kwargs)
+
+    monkeypatch.setattr(calc._backend, "compute_jacobian", spy_compute_jac)
+
+    cfg = QueryBatchingConfig(query_gradient_low_rank=10, score_module_partitions=2)
+    scores = _collect_query_batched_scores(calc, test_loader, train_loader, cfg)
+    np.testing.assert_allclose(scores, baseline, atol=1e-4)
+
+    total_watched = len(calc.model.weights)
+    assert total_watched == 4
+    # Query batches (2) use full weights; train batches (2*4*2 partitions=16) must use strict subsets!
+    train_subset_calls = [c for c in subset_weight_counts if c < total_watched]
+    assert len(train_subset_calls) == 2 * len(train_loader) * 2
+
+
+def test_top_k_both_orders_and_streaming_memory_bound_pytorch():
+    """Top-k must match full sorting for both DESCENDING and ASCENDING; streaming peak RAM must stay flat."""
+    import tracemalloc
+
+    calc, train_loader, test_loader = _make_factorized_calc(KfacIHVP, normalize=False)
+    full_scores = _collect_standard_scores(calc, test_loader, train_loader)
+    train_inputs = _collect_train_inputs(train_loader)
+
+    for order in (ORDER.DESCENDING, ORDER.ASCENDING):
+        if order == ORDER.DESCENDING:
+            indices = np.argsort(-full_scores, axis=1)[:, :3]
+        else:
+            indices = np.argsort(full_scores, axis=1)[:, :3]
+        expected_vals = np.take_along_axis(full_scores, indices, axis=1)
+        expected_samples = train_inputs[indices]
+
+        vals, samples = _collect_top_k_query_mode(
+            calc,
+            test_loader,
+            train_loader,
+            k=3,
+            config=QueryBatchingConfig(query_gradient_accumulation_steps=2),
+            order=order,
+        )
+        np.testing.assert_allclose(vals, expected_vals, atol=1e-4)
+        np.testing.assert_allclose(samples, expected_samples, atol=1e-4)
+
+    # Shuffled loader alignment in stream_influence_values_query_batched and disk-backed nested API
+    x_tr = torch.randn(24, 4)
+    y_tr = torch.randn(24, 2)
+    shuffled_loader = DataLoader(TensorDataset(x_tr, y_tr), batch_size=6, shuffle=True)
+    cfg_stream = QueryBatchingConfig(query_gradient_accumulation_steps=2, nested_score_storage="disk")
+    for q_batches, t_batch, s in calc.stream_influence_values_query_batched(test_loader, shuffled_loader, cfg_stream):
+        # Independently verify scores against the EXACT yielded t_batch
+        q_all = (torch.cat([qb[0] for qb in q_batches], dim=0), torch.cat([qb[1] for qb in q_batches], dim=0))
+        ref = calc._estimate_individual_influence_values_from_batch(t_batch, q_all)
+        np.testing.assert_allclose(s.detach().numpy(), ref.detach().numpy(), atol=1e-4)
+
+    # Streaming peak Python memory stays bounded as train batches grow 10x
+    def _measure_stream_peak(n_batches: int) -> int:
+        gen = torch.Generator().manual_seed(99)
+        ds = DataLoader(
+            TensorDataset(torch.randn(n_batches * 4, 4, generator=gen), torch.randn(n_batches * 4, 2, generator=gen)),
+            batch_size=4,
+            shuffle=False,
+        )
+        tracemalloc.start()
+        try:
+            for _qb, _tb, _s in calc.stream_influence_values_query_batched(test_loader, ds):
+                pass
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        return peak
+
+    peak_small = _measure_stream_peak(5)
+    peak_large = _measure_stream_peak(50)
+    # 10x more training batches must not cause anywhere near 10x peak memory growth
+    assert peak_large < max(peak_small * 2.5, peak_small + 256 * 1024)

@@ -387,3 +387,219 @@ def test_query_batching_config_validation_rank():
 
 def test_query_batching_config_valid_defaults():
     QueryBatchingConfig().validate()  # should not raise
+
+
+# ---------------------------------------------------------------------------
+# Merge Gates 3 & 4: TF tail batches, SVD dtype, instrumentation, streaming & memory
+# ---------------------------------------------------------------------------
+
+def test_tf_tail_batches_with_data_partitions_and_accumulation():
+    """Short final training and query batches must work with score_data_partitions > 1 and accumulation > 1."""
+    set_seed()
+    model = Sequential([
+        Input(shape=(4,), dtype=tf.float32),
+        Dense(3, use_bias=True, dtype=tf.float32),
+        Dense(2, use_bias=True, dtype=tf.float32),
+    ])
+    loss = MeanSquaredError(reduction=Reduction.NONE)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss)
+
+    rng = np.random.default_rng(12)
+    x_train = rng.standard_normal((11, 4)).astype(np.float32)  # batches: 4, 4, 3
+    y_train = rng.standard_normal((11, 2)).astype(np.float32)
+    x_test = rng.standard_normal((5, 4)).astype(np.float32)    # batches: 2, 2, 1
+    y_test = rng.standard_normal((5, 2)).astype(np.float32)
+
+    train_ds = tf.data.Dataset.from_tensor_slices((x_train, y_train)).batch(4)
+    test_ds = tf.data.Dataset.from_tensor_slices((x_test, y_test)).batch(2)
+
+    ihvp = EkfacIHVP(inf_model, train_ds, damping=1e-2)
+    calc = FirstOrderInfluenceCalculator(inf_model, train_ds, ihvp, normalize=False)
+
+    standard = _collect_standard_scores(calc, test_ds, train_ds)
+    cfg = QueryBatchingConfig(query_gradient_accumulation_steps=2, score_data_partitions=2)
+    query_scores = _collect_public_query_mode_scores(calc, test_ds, train_ds, cfg)
+    np.testing.assert_allclose(query_scores, standard, atol=1e-4)
+
+    # Verify sample alignment through public API
+    seen_train_x = []
+    first_query_batch, first_scores_ds = next(iter(
+        calc.estimate_influence_values_in_batches(
+            test_ds,
+            train_ds,
+            preconditioning_mode=PreconditioningMode.QUERY,
+            query_batching_config=cfg,
+        )
+    ))
+    np.testing.assert_allclose(first_query_batch[0].numpy(), x_test[:2], atol=1e-6)
+    for train_batch, _scores in first_scores_ds:
+        seen_train_x.append(train_batch[0].numpy())
+    np.testing.assert_allclose(np.concatenate(seen_train_x, axis=0), x_train, atol=1e-6)
+
+    # Disk-backed nested storage must also match
+    cfg_disk = QueryBatchingConfig(
+        query_gradient_accumulation_steps=2,
+        score_data_partitions=2,
+        nested_score_storage="disk",
+    )
+    disk_scores = _collect_public_query_mode_scores(calc, test_ds, train_ds, cfg_disk)
+    np.testing.assert_allclose(disk_scores, standard, atol=1e-4)
+
+
+def test_svd_dtype_upcast_and_rank_saturation_tf():
+    """query_gradient_svd_dtype must factorize in float64, cast back to float32, and match dense at full rank."""
+    calc_exact, train_ds, test_ds = _make_calc(normalize=False)
+    dense_exact = _collect_query_batched_scores(calc_exact, test_ds, train_ds)
+    cfg_global = QueryBatchingConfig(query_gradient_low_rank=10, query_gradient_svd_dtype=tf.float64)
+    lowrank_exact = _collect_query_batched_scores(calc_exact, test_ds, train_ds, cfg_global)
+    np.testing.assert_allclose(lowrank_exact, dense_exact, atol=1e-4)
+
+    _, first_scores_ds = next(iter(calc_exact.estimate_influence_values_query_batched(test_ds, train_ds, cfg_global)))
+    _, first_score_tensor = next(iter(first_scores_ds))
+    assert first_score_tensor.dtype == tf.float32
+
+    calc_ek, train_ds_f, test_ds_f = _make_factorized_calc(EkfacIHVP, normalize=False)
+    dense_ek = _collect_query_batched_scores(calc_ek, test_ds_f, train_ds_f)
+    cfg_mod = QueryBatchingConfig(query_gradient_low_rank=10, query_gradient_svd_dtype=tf.float64)
+    lowrank_ek = _collect_query_batched_scores(calc_ek, test_ds_f, train_ds_f, cfg_mod)
+    np.testing.assert_allclose(lowrank_ek, dense_ek, atol=1e-4)
+
+    _, first_scores_ds_m = next(iter(calc_ek.estimate_influence_values_query_batched(test_ds_f, train_ds_f, cfg_mod)))
+    _, first_score_tensor_m = next(iter(first_scores_ds_m))
+    assert first_score_tensor_m.dtype == tf.float32
+
+
+def test_single_ihvp_per_query_and_single_train_grad_for_normalized_tf(monkeypatch):
+    """Verify 1 IHVP per query batch, gradient reuse across query group, and no double train grad under normalize=True."""
+    calc, train_ds, test_ds = _make_factorized_calc(EkfacIHVP, normalize=True)
+    standard = _collect_standard_scores(calc, test_ds, train_ds)
+
+    ihvp_flat_calls = 0
+    ihvp_mod_calls = 0
+    jac_calls = 0
+
+    orig_flat = calc.ihvp_calculator.precondition_gradient
+    orig_mod = calc.ihvp_calculator.precondition_gradient_per_module
+    orig_jac = calc.model.batch_jacobian_tensor
+
+    def spy_flat(*args, **kwargs):
+        nonlocal ihvp_flat_calls
+        ihvp_flat_calls += 1
+        return orig_flat(*args, **kwargs)
+
+    def spy_mod(*args, **kwargs):
+        nonlocal ihvp_mod_calls
+        ihvp_mod_calls += 1
+        return orig_mod(*args, **kwargs)
+
+    def spy_jac(*args, **kwargs):
+        nonlocal jac_calls
+        jac_calls += 1
+        return orig_jac(*args, **kwargs)
+
+    monkeypatch.setattr(calc.ihvp_calculator, "precondition_gradient", spy_flat)
+    monkeypatch.setattr(calc.ihvp_calculator, "precondition_gradient_per_module", spy_mod)
+    monkeypatch.setattr(calc.model, "batch_jacobian_tensor", spy_jac)
+
+    cfg = QueryBatchingConfig(query_gradient_low_rank=10, query_gradient_accumulation_steps=2)
+    streamed_scores = []
+    for _q_batches, _t_batch, s in calc.stream_influence_values_query_batched(test_ds, train_ds, cfg):
+        streamed_scores.append(s.numpy())
+    full_streamed = np.concatenate(streamed_scores, axis=1)
+    np.testing.assert_allclose(full_streamed, standard, atol=1e-4)
+
+    assert ihvp_flat_calls == 0
+    assert ihvp_mod_calls == 2
+    assert jac_calls == 2 + 4
+
+
+def test_module_partitioning_avoids_full_jacobian_allocation_tf(monkeypatch):
+    """score_module_partitions > 1 must call compute_jacobian on weight subsets."""
+    calc, train_ds, test_ds = _make_factorized_calc(EkfacIHVP, normalize=True)
+    baseline = _collect_query_batched_scores(calc, test_ds, train_ds)
+
+    subset_weight_counts = []
+    orig_compute_jac = calc._backend.compute_jacobian
+
+    def spy_compute_jac(model, weights, *args, **kwargs):
+        subset_weight_counts.append(len(weights))
+        return orig_compute_jac(model, weights, *args, **kwargs)
+
+    monkeypatch.setattr(calc._backend, "compute_jacobian", spy_compute_jac)
+
+    cfg = QueryBatchingConfig(query_gradient_low_rank=10, score_module_partitions=2)
+    scores = _collect_query_batched_scores(calc, test_ds, train_ds, cfg)
+    np.testing.assert_allclose(scores, baseline, atol=1e-4)
+
+    total_watched = len(calc.model.weights)
+    train_subset_calls = [c for c in subset_weight_counts if c < total_watched]
+    assert len(train_subset_calls) == 2 * 4 * 2
+
+
+def test_top_k_both_orders_and_streaming_memory_bound_tf():
+    """Top-k must match full sorting for both DESCENDING and ASCENDING; streaming peak RAM must stay flat."""
+    import tracemalloc
+
+    calc, train_ds, test_ds = _make_factorized_calc(KfacIHVP, normalize=False)
+    full_scores = _collect_standard_scores(calc, test_ds, train_ds)
+    train_inputs = _collect_train_inputs(train_ds)
+
+    for order in (ORDER.DESCENDING, ORDER.ASCENDING):
+        if order == ORDER.DESCENDING:
+            indices = np.argsort(-full_scores, axis=1)[:, :3]
+        else:
+            indices = np.argsort(full_scores, axis=1)[:, :3]
+        expected_vals = np.take_along_axis(full_scores, indices, axis=1)
+        expected_samples = train_inputs[indices]
+
+        vals, samples = _collect_top_k_query_mode(
+            calc,
+            test_ds,
+            train_ds,
+            k=3,
+            config=QueryBatchingConfig(query_gradient_accumulation_steps=2),
+            order=order,
+        )
+        np.testing.assert_allclose(vals, expected_vals, atol=1e-4)
+        np.testing.assert_allclose(samples, expected_samples, atol=1e-4)
+
+    # Streaming must retain at most one training batch at a time (flat memory as batches grow)
+    import gc
+
+    def _make_stream_train_ds(n_batches: int):
+        rng = np.random.default_rng(99)
+
+        def _gen():
+            for _ in range(n_batches):
+                yield (
+                    tf.constant(rng.standard_normal((4, 4)).astype(np.float32)),
+                    tf.constant(rng.standard_normal((4, 2)).astype(np.float32)),
+                )
+
+        return tf.data.Dataset.from_generator(
+            _gen,
+            output_signature=(
+                tf.TensorSpec(shape=(None, 4), dtype=tf.float32),
+                tf.TensorSpec(shape=(None, 2), dtype=tf.float32),
+            ),
+        )
+
+    def _measure_stream_peak(n_batches: int) -> int:
+        ds = _make_stream_train_ds(n_batches)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            count = 0
+            for _qb, _tb, _s in calc.stream_influence_values_query_batched(test_ds, ds):
+                count += 1
+            assert count == 2 * n_batches
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        return peak
+
+    _measure_stream_peak(2)  # warmup
+    peak_small = _measure_stream_peak(5)
+    peak_large = _measure_stream_peak(25)
+    # 5x more training batches must stay well below linear growth (within GC noise floor)
+    assert peak_large < max(peak_small * 2.5, peak_small + 1024 * 1024)
