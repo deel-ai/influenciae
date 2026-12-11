@@ -1359,3 +1359,59 @@ def test_checkpoint_schema_v1_rejected_pytorch(tmp_path):
 
     with pytest.raises(ValueError, match="schema version"):
         KfacIHVP(inf_model, loader, factors_path=str(ckpt_dir))
+
+
+# ---------------------------------------------------------------------------
+# 8. Follow-up correctness & hygiene regression gates (PyTorch)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shared_mask", [False, True])
+def test_left_aligned_sample_weight_broadcasting_pytorch(shared_mask):
+    """Per-example and shared token masks agree across the batch and Jacobian paths."""
+    layer = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        layer.weight.fill_(1.0)
+    model = nn.Sequential(layer)
+    loss_fn = nn.MSELoss(reduction="none")
+    x = torch.tensor([[[1.0], [3.0], [5.0]], [[2.0], [4.0], [6.0]]], dtype=torch.float64)
+    y = torch.zeros_like(x)
+    mask = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64)
+    if not shared_mask:
+        mask = mask.repeat(2, 1)
+
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    backend = inf_model.backend
+    weights = inf_model.weights
+
+    # Differentiate each example with its first token selected: d(x*w)^2/dw = 2*x^2.
+    per_example_loss = (loss_fn(model(x), y) * mask.unsqueeze(-1)).sum(dim=(1, 2))
+    direct_jac = np.array([
+        torch.autograd.grad(loss, weights, retain_graph=True)[0].item()
+        for loss in per_example_loss
+    ]).reshape(-1, 1)
+    np.testing.assert_allclose(direct_jac, np.array([[2.0], [8.0]]), atol=1e-12)
+
+    loss_val = backend.compute_loss(model, loss_fn, x, y, mask)
+    assert tuple(loss_val.shape) == (2, 3, 1)
+    np.testing.assert_allclose(loss_val.sum().detach().numpy(), 5.0, atol=1e-12)
+
+    grad_val = backend.compute_gradient(model, weights, loss_fn, x, y, mask).detach().numpy()
+    jac_public = backend.compute_jacobian(model, weights, loss_fn, x, y, mask).detach().numpy()
+    jac_vmap = backend._compute_jacobian_vmap(model, weights, loss_fn, x, y, mask).detach().numpy()
+    jac_loop = backend._compute_jacobian_loop(model, weights, loss_fn, x, y, mask).detach().numpy()
+
+    np.testing.assert_allclose(grad_val, direct_jac.sum(axis=0), atol=1e-12)
+    np.testing.assert_allclose(jac_public, direct_jac, atol=1e-12)
+    np.testing.assert_allclose(jac_vmap, direct_jac, atol=1e-12)
+    np.testing.assert_allclose(jac_loop, direct_jac, atol=1e-12)
+
+    # Incompatible leading dimensions must raise ValueError
+    bad_mask = torch.ones(1, 2, dtype=torch.float64)
+    with pytest.raises(ValueError, match="incompatible"):
+        backend.compute_loss(model, loss_fn, x, y, bad_mask)
+
+    bad_batch = torch.ones(3, 3, dtype=torch.float64)
+    for differentiate in (backend.compute_jacobian, backend._compute_jacobian_loop):
+        with pytest.raises(ValueError, match="input batch size"):
+            differentiate(model, weights, loss_fn, x, y, bad_batch)

@@ -1219,10 +1219,7 @@ class KroneckerFactors:
 
     def _broadcast_weights_to_loss_pytorch(self, loss_tensor: Any, weights: Any) -> Any:
         """Broadcast non-negative sample/position weights to match *loss_tensor*."""
-        w = weights.to(device=loss_tensor.device, dtype=loss_tensor.dtype)
-        while w.ndim < loss_tensor.ndim:
-            w = w.unsqueeze(-1)
-        return w
+        return cast(Any, self.backend).broadcast_sample_weight(loss_tensor, weights)
 
     def _broadcast_weights_to_loss_tensorflow(self, loss_tensor: Any, weights: Any) -> Any:
         """Broadcast non-negative sample/position weights to match *loss_tensor*."""
@@ -1346,7 +1343,7 @@ class KroneckerFactors:
             raise AssertionError("Unreachable true Fisher loss branch.")
 
         if sample_weight is not None:
-            w = self._broadcast_weights_to_loss_pytorch(per_elem_nll, sample_weight.detach())
+            w = self._broadcast_weights_to_loss_pytorch(per_elem_nll, sample_weight).detach()
             if bool(torch.any(w < 0)):
                 raise ValueError("sample_weight must be non-negative when fisher_type='true'.")
             # Scaling the score by sqrt(w) makes E[g g^T] linear in w (and 0 where w == 0).

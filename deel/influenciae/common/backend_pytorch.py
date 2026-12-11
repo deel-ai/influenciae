@@ -172,6 +172,62 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
 
         return watched_parameter_names
 
+    def broadcast_sample_weight(
+        self,
+        loss_tensor: torch.Tensor,
+        sample_weight: Any,
+    ) -> torch.Tensor:
+        """Broadcast *sample_weight* to *loss_tensor* using left-aligned axes.
+
+        Trailing singleton dimensions beyond ``loss_tensor.ndim`` are squeezed,
+        leading dimensions are validated for compatibility, and trailing axes
+        are unsqueezed until ``w.ndim == loss_tensor.ndim``.
+        """
+        if isinstance(sample_weight, torch.Tensor):
+            w = sample_weight.to(device=loss_tensor.device, dtype=loss_tensor.dtype)
+        else:
+            w = torch.as_tensor(sample_weight, device=loss_tensor.device, dtype=loss_tensor.dtype)
+
+        while w.ndim > loss_tensor.ndim and w.shape[-1] == 1:
+            w = w.squeeze(-1)
+
+        if w.ndim > loss_tensor.ndim:
+            raise ValueError(
+                f"sample_weight shape {tuple(w.shape)} has higher rank than "
+                f"loss shape {tuple(loss_tensor.shape)}."
+            )
+
+        for dim_idx, (w_dim, loss_dim) in enumerate(zip(w.shape, loss_tensor.shape)):
+            if w_dim not in (1, loss_dim):
+                raise ValueError(
+                    f"sample_weight shape {tuple(w.shape)} is incompatible with "
+                    f"loss shape {tuple(loss_tensor.shape)} at dimension {dim_idx}."
+                )
+
+        while w.ndim < loss_tensor.ndim:
+            w = w.unsqueeze(-1)
+
+        return w
+
+    def _prepare_jacobian_sample_weight(
+        self, inputs: torch.Tensor, sample_weight: Any
+    ) -> Optional[torch.Tensor]:
+        """Expand a shared leading weight axis before splitting into single examples."""
+        if sample_weight is None:
+            return None
+
+        weights = torch.as_tensor(sample_weight, device=inputs.device)
+        if weights.ndim == 0:
+            return weights
+
+        batch_size = inputs.shape[0]
+        if weights.shape[0] not in (1, batch_size):
+            raise ValueError(
+                f"sample_weight shape {tuple(weights.shape)} is incompatible with "
+                f"input batch size {batch_size} at dimension 0."
+            )
+        return weights.expand(batch_size, *weights.shape[1:])
+
     def _compute_jacobian_loop(
         self,
         model: nn.Module,
@@ -190,6 +246,7 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
             return torch.zeros(batch_size, 0, device=inputs.device, dtype=dtype)
 
         jacobian = torch.zeros(batch_size, num_params, device=inputs.device, dtype=dtype)
+        batch_weights = self._prepare_jacobian_sample_weight(inputs, sample_weight)
 
         for i in range(batch_size):
             model.zero_grad()
@@ -199,8 +256,9 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
             predictions = model(input_sample)
             loss = loss_function(predictions, target_sample)
 
-            if sample_weight is not None:
-                loss = loss * sample_weight[i]
+            if batch_weights is not None:
+                sample_weight_sample = batch_weights[i:i+1] if batch_weights.ndim else batch_weights
+                loss = loss * self.broadcast_sample_weight(loss, sample_weight_sample)
 
             loss = self.ensure_per_sample_loss(loss).sum()
             loss.backward(retain_graph=i < batch_size - 1)
@@ -256,6 +314,9 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
             loss = self.ensure_per_sample_loss(loss)
             return loss.sum()
 
+        batch_weights = self._prepare_jacobian_sample_weight(inputs, sample_weight)
+        sample_weight_is_batched = batch_weights is not None and batch_weights.ndim > 0
+
         def single_sample_weighted_loss(
             watched_tensors: Tuple[torch.Tensor, ...],
             input_sample: torch.Tensor,
@@ -270,20 +331,26 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
                 (input_sample.unsqueeze(0),),
             )
             loss = loss_function(predictions, target_sample.unsqueeze(0))
-            loss = loss * sample_weight_sample
+            sw_batched = (
+                sample_weight_sample.unsqueeze(0)
+                if sample_weight_is_batched
+                else sample_weight_sample
+            )
+            loss = loss * self.broadcast_sample_weight(loss, sw_batched)
             loss = self.ensure_per_sample_loss(loss)
             return loss.sum()
 
-        if sample_weight is None:
+        if batch_weights is None:
             per_sample_grads = torch.vmap(
                 torch.func.grad(single_sample_loss),
                 in_dims=(None, 0, 0),
             )(watched_values, inputs, targets)
         else:
+            sw_in_dim = 0 if sample_weight_is_batched else None
             per_sample_grads = torch.vmap(
                 torch.func.grad(single_sample_weighted_loss),
-                in_dims=(None, 0, 0, 0),
-            )(watched_values, inputs, targets, sample_weight)
+                in_dims=(None, 0, 0, sw_in_dim),
+            )(watched_values, inputs, targets, batch_weights)
 
         return torch.cat([grad.reshape(batch_size, -1) for grad in per_sample_grads], dim=1)
 
@@ -300,7 +367,7 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         loss = loss_function(predictions, targets)
 
         if sample_weight is not None:
-            loss = loss * sample_weight
+            loss = loss * self.broadcast_sample_weight(loss, sample_weight)
 
         return loss
 
@@ -365,7 +432,7 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         loss = loss_function(predictions, targets)
 
         if sample_weight is not None:
-            loss = loss * sample_weight
+            loss = loss * self.broadcast_sample_weight(loss, sample_weight)
 
         loss = self.ensure_per_sample_loss(loss).sum()
         loss.backward()
