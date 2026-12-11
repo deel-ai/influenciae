@@ -1687,12 +1687,37 @@ def test_zero_active_weight_block_and_small_eig_stability_tf(tmp_path):
     # Tiny numerical noise eigenvalue with damping=0 must not explode
     noisy = tf.constant([1.0, 1e-18], dtype=tf.float64)
     inv_zero = _safe_inverse_eigenvalues(
-        noisy, inf_model.backend, layer_idx=0, singular_block_policy="zero", damping_is_zero=True
+        noisy, inf_model.backend, layer_idx=0, singular_block_policy="zero", damping_is_zero=True, max_dim=2
     ).numpy()
     np.testing.assert_allclose(inv_zero, np.array([1.0, 0.0]), atol=1e-12)
     with pytest.raises(ValueError, match="Singular curvature block"):
         _safe_inverse_eigenvalues(
-            noisy, inf_model.backend, layer_idx=0, singular_block_policy="raise", damping_is_zero=True
+            noisy, inf_model.backend, layer_idx=0, singular_block_policy="raise", damping_is_zero=True, max_dim=2
+        )
+
+    # Wide float32 layer spectrum (1024 x 512): tolerance must scale with max_dim (linear), not size (quadratic)
+    wide_eigs = np.full(1024 * 512, 0.01, dtype=np.float32)
+    wide_eigs[0] = 1.0
+    wide_eigs[-1] = 1e-7
+    inv_wide = _safe_inverse_eigenvalues(
+        tf.constant(wide_eigs, dtype=tf.float32),
+        inf_model.backend,
+        layer_idx=0,
+        singular_block_policy="zero",
+        damping_is_zero=True,
+        max_dim=1024,
+    ).numpy()
+    np.testing.assert_allclose(inv_wide[0], 1.0, rtol=1e-5)
+    np.testing.assert_allclose(inv_wide[1], 100.0, rtol=1e-5)
+    assert inv_wide[-1] == 0.0
+    with pytest.raises(ValueError, match="Singular curvature block"):
+        _safe_inverse_eigenvalues(
+            tf.constant(wide_eigs, dtype=tf.float32),
+            inf_model.backend,
+            layer_idx=0,
+            singular_block_policy="raise",
+            damping_is_zero=True,
+            max_dim=1024,
         )
 
 

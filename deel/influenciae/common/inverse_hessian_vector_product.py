@@ -900,6 +900,7 @@ def _safe_inverse_eigenvalues(
     layer_idx: int,
     singular_block_policy: str = "zero",
     damping_is_zero: bool = False,
+    max_dim: Optional[int] = None,
 ) -> Any:
     """Invert non-negative damped eigenvalues with explicit singular-block handling."""
     dtype = backend.get_dtype(lam_damped)
@@ -910,7 +911,8 @@ def _safe_inverse_eigenvalues(
             max_val = float(np.max(lam_np))
             if max_val > 0.0 and np.issubdtype(lam_np.dtype, np.floating):
                 eps = float(getattr(np.finfo(lam_np.dtype), "eps"))
-                tol_val = max_val * eps * float(lam_np.size)
+                scale_dim = float(max_dim) if max_dim is not None else float(lam_np.size)
+                tol_val = max_val * eps * scale_dim
 
     tol_t = backend.to_device(
         backend.constant(tol_val, dtype=dtype),
@@ -920,10 +922,11 @@ def _safe_inverse_eigenvalues(
     if singular_block_policy == "raise":
         has_singular = bool(backend.to_numpy(backend.reduce_any(lam_damped <= tol_t)))
         if has_singular:
+            threshold_desc = f"<= {tol_val:.3e}" if tol_val > 0.0 else "<= 0"
             raise ValueError(
                 f"Singular curvature block encountered for layer {layer_idx}: "
-                "one or more damped eigenvalues are <= 0. Use positive scalar damping "
-                "or singular_block_policy='zero'."
+                f"one or more damped eigenvalues are {threshold_desc}. "
+                "Use positive scalar damping or singular_block_policy='zero'."
             )
     mask_f = backend.cast(positive_mask, dtype)
     ones = backend.ones_like(lam_damped)
@@ -1234,6 +1237,7 @@ class KfacIHVP(_KroneckerIHVPBase):
                     layer_idx=idx,
                     singular_block_policy=self.singular_block_policy,
                     damping_is_zero=(self.damping == 0.0),
+                    max_dim=max(info.n_out, info.n_in_eff),
                 )
 
                 self.Q_A[idx] = q_a
@@ -1434,6 +1438,7 @@ class EkfacIHVP(_KroneckerIHVPBase):
                     layer_idx=idx,
                     singular_block_policy=self.singular_block_policy,
                     damping_is_zero=layer_lam_is_zero,
+                    max_dim=max(info.n_out, info.n_in_eff),
                 )
                 self._build_inv_eig_views(idx, inv_eigs, info.n_out, info.n_in_eff)
 
