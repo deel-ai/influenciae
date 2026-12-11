@@ -105,7 +105,7 @@ def _position_weights(
     """Align a sample weight to a call only when the axes describe its positions."""
     if weight is None:
         return None
-    weights = backend.to_device(backend.convert_to_tensor(weight, dtype=reference.dtype), reference)
+    weights = backend.to_device(backend.cast(backend.convert_to_tensor(weight), reference.dtype), reference)
     shape = tuple(weights.shape)
     batch_size = int(reference.shape[0])
     n_positions = int(reference.shape[1])
@@ -168,16 +168,26 @@ def _diagonalize(factors: FittedKroneckerFactors, backend: BaseBackend) -> None:
         factors.Lambda_G[idx], factors.Q_G[idx] = _eigh(factors.G[idx], backend)
 
 
+def _fisher_config(model: BaseInfluenceModel, fisher_type: str) -> Optional[Dict[str, Any]]:
+    if fisher_type == "true":
+        return _capture_module(model.backend).true_fisher_config(model.loss_function)
+    if fisher_type != "empirical":
+        raise ValueError("fisher_type must be either 'empirical' or 'true'.")
+    return None
+
+
 def fit_kfac_factors(
     model: BaseInfluenceModel,
     train_dataset: DatasetLike,
     layer_map: LayerParameterMap,
     module_partition_size: Optional[int] = None,
     offload_activations_to_cpu: bool = False,
+    fisher_type: Literal["empirical", "true"] = "empirical",
 ) -> FittedKroneckerFactors:
-    """Fit the empirical expand approximation in one pass per layer partition."""
+    """Fit the expand approximation in one pass per layer partition."""
     backend = model.backend
     capture = _capture_module(backend)
+    fisher_config = _fisher_config(model, fisher_type)
     partitions = _fit_partitions(layer_map, train_dataset, module_partition_size)
     for info in layer_map.layers_info:
         weight, _ = backend.get_layer_weight_and_bias(info.layer)
@@ -185,15 +195,25 @@ def fit_kfac_factors(
             raise ValueError(f"Layer '{info.layer_name}' must use float32 or float64 for K-FAC.")
         capture.validate_layer(info)
 
-    factors = FittedKroneckerFactors(layer_map)
+    factors = FittedKroneckerFactors(layer_map, fisher_type=fisher_type)
     with _without_autocast(model):
         for partition in partitions:
-            _accumulate_factors(factors, model, train_dataset, partition, capture, offload_activations_to_cpu)
+            _accumulate_factors(
+                factors, model, train_dataset, partition, capture, offload_activations_to_cpu, fisher_config,
+            )
         _diagonalize(factors, backend)
     return factors
 
 
-def _accumulate_factors(factors, model, train_dataset, partition, capture, offload):
+def _accumulate_factors(
+    factors: FittedKroneckerFactors,
+    model: BaseInfluenceModel,
+    train_dataset: DatasetLike,
+    partition: Sequence[LayerInfo],
+    capture: Any,
+    offload: bool,
+    fisher_config: Optional[Dict[str, Any]],
+) -> None:
     backend = model.backend
     a_sums = {}
     g_sums = {}
@@ -205,20 +225,28 @@ def _accumulate_factors(factors, model, train_dataset, partition, capture, offlo
         batch_size = _infer_batch_size(inputs, targets, backend)
         n_examples += batch_size
         n_batches += 1
-        calls = capture.capture_batch(model, inputs, targets, sample_weight, partition, offload) if partition else {}
+        calls = capture.capture_batch(
+            model, inputs, targets, sample_weight, partition, offload, fisher_config,
+        ) if partition else {}
+        label_mask = capture.label_mask(model.loss_function, targets)
         invoked.update(calls)
         for info in partition:
             idx = info.layer_idx
             for activation, delta in calls.get(idx, ()):
                 a, d, positions = _invocation_rows(model, capture, info, activation, delta, batch_size)
-                weights = _position_weights(
-                    sample_weight, a, positions, backend.is_conv2d_layer(info.layer), backend,
-                )
+                convolution = backend.is_conv2d_layer(info.layer)
+                weights = _position_weights(sample_weight, a, positions, convolution, backend)
+                active_labels = _position_weights(label_mask, a, positions, convolution, backend)
+                if active_labels is not None:
+                    weights = active_labels if weights is None else weights * active_labels
                 count = batch_size * int(a.shape[1])
                 if weights is not None:
-                    mask = backend.cast(weights != 0, a.dtype)
-                    count = float(backend.to_numpy(backend.reduce_sum(mask)))
-                    a = a * backend.expand_dims(mask, 2)
+                    # Empirical binarizes weights != 0 on A while true Fisher weights A linearly via sqrt(weights);
+                    # d is not re-masked because backprop already carries the loss weights.
+                    if fisher_config is None:
+                        weights = backend.cast(weights != 0, a.dtype)
+                    count = float(backend.to_numpy(backend.reduce_sum(weights)))
+                    a = a * backend.expand_dims(backend.sqrt(weights), 2)
                 a = backend.reshape(a, (-1, info.n_in_eff))
                 d = backend.reshape(d, (-1, info.n_out))
                 a_sums[idx] = a_sums.get(idx, 0) + backend.matmul(backend.transpose(a), a)
@@ -253,6 +281,7 @@ def fit_ekfac_factors(
     n_ekfac_samples: Optional[int] = None,
     module_partition_size: Optional[int] = None,
     offload_activations_to_cpu: bool = False,
+    fisher_type: Literal["empirical", "true"] = "empirical",
 ) -> FittedKroneckerFactors:
     """Fit the Kronecker eigenbasis and replay data to correct its spectrum."""
     if n_ekfac_samples is not None and (
@@ -261,21 +290,32 @@ def fit_ekfac_factors(
         raise ValueError("n_ekfac_samples must be a positive integer or None.")
     if is_one_shot(train_dataset):
         raise TypeError("EK-FAC fitting requires a re-iterable train_dataset.")
-    factors = fit_kfac_factors(model, train_dataset, layer_map, module_partition_size, offload_activations_to_cpu)
+    factors = fit_kfac_factors(
+        model, train_dataset, layer_map, module_partition_size, offload_activations_to_cpu, fisher_type,
+    )
     factors.method = "ekfac"
     factors.n_ekfac_samples = n_ekfac_samples
     capture = _capture_module(model.backend)
+    fisher_config = _fisher_config(model, fisher_type)
     corrected = {}
     with _without_autocast(model):
         for partition in _fit_partitions(layer_map, train_dataset, module_partition_size):
             corrected.update(_correct_spectrum(
-                factors, model, train_dataset, partition, capture, offload_activations_to_cpu,
+                factors, model, train_dataset, partition, capture, offload_activations_to_cpu, fisher_config,
             ))
     factors.Lambda_corrected = corrected
     return factors
 
 
-def _correct_spectrum(factors, model, train_dataset, partition, capture, offload):
+def _correct_spectrum(
+    factors: FittedKroneckerFactors,
+    model: BaseInfluenceModel,
+    train_dataset: DatasetLike,
+    partition: Sequence[LayerInfo],
+    capture: Any,
+    offload: bool,
+    fisher_config: Optional[Dict[str, Any]],
+) -> Dict[int, Tensor]:
     backend = model.backend
     n_samples = 0
     cap = factors.n_ekfac_samples
@@ -287,7 +327,9 @@ def _correct_spectrum(factors, model, train_dataset, partition, capture, offload
             inputs, targets, sample_weight = slice_batch((inputs, targets, sample_weight), 0, cap - n_samples, batch_size)
             batch_size = cap - n_samples
         n_samples += batch_size
-        calls = capture.capture_batch(model, inputs, targets, sample_weight, partition, offload) if partition else {}
+        calls = capture.capture_batch(
+            model, inputs, targets, sample_weight, partition, offload, fisher_config,
+        ) if partition else {}
         for info in partition:
             idx = info.layer_idx
             per_example = None

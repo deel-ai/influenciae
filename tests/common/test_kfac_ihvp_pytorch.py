@@ -529,3 +529,81 @@ def test_ekfac_correction_sums_shared_calls_before_squaring():
     rotated = fit.factors.Q_G[0].T @ direct @ fit.factors.Q_A[0]
     torch.testing.assert_close(fit.factors.Lambda_corrected[0], rotated.square().mean(dim=0))
     assert fit.damping == 0.1
+
+
+@pytest.mark.parametrize("from_logits", [True, False])
+def test_true_fisher_bernoulli(from_logits):
+    torch.manual_seed(2026)
+    dense = torch.nn.Linear(1, 2, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        dense.weight.zero_()
+    core = dense if from_logits else torch.nn.Sequential(dense, torch.nn.Sigmoid())
+    loss = torch.nn.BCEWithLogitsLoss(reduction="none") if from_logits else torch.nn.BCELoss(reduction="none")
+    model = BaseInfluenceModel(core, loss_function=loss)
+    x = torch.tensor([[1.], [2.]], dtype=torch.float64).repeat(256, 1)
+    y = torch.zeros(512, 2, dtype=torch.float64)
+    weights = torch.tensor([1., 3.], dtype=torch.float64).repeat(256)
+    fit = KfacIHVP(model, [(x, y, weights)], fisher_type="true")
+    idx = fit.layer_map.layers_info[0].layer_idx
+    np.testing.assert_allclose(fit.factors.A[idx], [[3.25]])
+    np.testing.assert_allclose(fit.factors.G[idx], [[0.5, 0.], [0., 0.5]], atol=0.1)
+
+
+def test_true_fisher_ignore_index():
+    torch.manual_seed(2026)
+    dense = torch.nn.Linear(1, 2, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        dense.weight.zero_()
+    model = BaseInfluenceModel(dense, loss_function=torch.nn.CrossEntropyLoss(ignore_index=-100, reduction="none"))
+    x = torch.tensor([[1.], [5.]], dtype=torch.float64).repeat(256, 1)
+    y = torch.tensor([0, -100], dtype=torch.long).repeat(256)
+    fit = KfacIHVP(model, [(x, y)], fisher_type="true")
+    np.testing.assert_allclose(fit.factors.A[0], [[1.0]])
+    np.testing.assert_allclose(fit.factors.G[0], [[0.125, -0.125], [-0.125, 0.125]], atol=1e-6)
+
+
+def test_true_fisher_rejects_unsupported_options():
+    dense = torch.nn.Linear(2, 2)
+    x = torch.eye(2)
+    y_cls = torch.tensor([0, 1], dtype=torch.long)
+    y_flt = torch.eye(2)
+
+    for loss, match in (
+        (torch.nn.CrossEntropyLoss(reduction="none", label_smoothing=0.1), "label smoothing"),
+        (torch.nn.CrossEntropyLoss(reduction="none", weight=torch.ones(2)), "class weights"),
+        (torch.nn.BCEWithLogitsLoss(reduction="none", pos_weight=torch.ones(2)), "pos_weight"),
+        (torch.nn.BCELoss(reduction="none", weight=torch.ones(2)), "weight"),
+        (torch.nn.L1Loss(reduction="none"), "does not support"),
+    ):
+        model = BaseInfluenceModel(dense, loss_function=loss)
+        y = y_cls if isinstance(loss, torch.nn.CrossEntropyLoss) else y_flt
+        with pytest.raises(ValueError, match=match):
+            KfacIHVP(model, [(x, y)], fisher_type="true")
+
+    mse_model = BaseInfluenceModel(dense, loss_function=torch.nn.MSELoss(reduction="none"))
+    with pytest.raises(ValueError, match="per-output"):
+        KfacIHVP(mse_model, [(x, y_flt, torch.ones((2, 2)))], fisher_type="true")
+    for bad_weight in (
+        torch.tensor([-1., 1.]),
+        torch.tensor([float("nan"), 1.]),
+        torch.tensor([float("inf"), 1.]),
+    ):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            KfacIHVP(mse_model, [(x, y_flt, bad_weight)], fisher_type="true")
+
+
+@pytest.mark.parametrize("categorical", [True, False])
+def test_true_fisher_covariance(categorical):
+    torch.manual_seed(2026)
+    dense = torch.nn.Linear(1, 2, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        dense.weight.zero_()
+    loss = torch.nn.CrossEntropyLoss(reduction="none") if categorical else torch.nn.MSELoss(reduction="none")
+    model = BaseInfluenceModel(dense, loss_function=loss)
+    x = torch.tensor([[1.], [2.]], dtype=torch.float64).repeat(256, 1)
+    y = torch.zeros(512, dtype=torch.long) if categorical else torch.zeros(512, 2, dtype=x.dtype)
+    weights = torch.tensor([1., 3.], dtype=x.dtype).repeat(256)
+    fit = KfacIHVP(model, [(x, y, weights)], fisher_type="true")
+    np.testing.assert_allclose(fit.factors.A[0], [[3.25]])
+    expected = [[0.5, -0.5], [-0.5, 0.5]] if categorical else [[2., 0.], [0., 2.]]
+    np.testing.assert_allclose(fit.factors.G[0], expected, atol=0.3)
