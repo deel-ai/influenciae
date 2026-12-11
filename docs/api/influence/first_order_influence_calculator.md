@@ -26,6 +26,10 @@ training points (or groups) on other test points (or groups).
 It also implements the RelatIF technique, which can be computed by setting the `normalize` attribute
 to `True`.
 
+PyTorch Jacobians align sample weights from the leading batch axis. Scalar,
+per-example, and shared leading-singleton weights are supported. Weights must
+broadcast into the unreduced loss shape without expanding it.
+
 ## Notebooks
 
 - [**Getting started**](https://drive.google.com/file/d/145Gi4gCYTKlRVJjsty5cPkdMGNJoNDws/view?usp=share_link)

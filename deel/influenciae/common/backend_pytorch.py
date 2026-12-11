@@ -106,6 +106,12 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         """Return whether a layer is a Linear layer."""
         return isinstance(layer, nn.Linear)
 
+    def is_conv2d_layer(self, layer: nn.Module) -> bool:
+        return isinstance(layer, nn.Conv2d)
+
+    def get_layer_weight_and_bias(self, layer: nn.Module) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        return layer.weight, layer.bias
+
     def layer_has_bias(self, layer: nn.Module) -> bool:
         """Return whether a layer uses a bias term."""
         return getattr(layer, 'bias', None) is not None
@@ -172,6 +178,29 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
 
         return watched_parameter_names
 
+    @staticmethod
+    def broadcast_sample_weight(loss: torch.Tensor, sample_weight: Any) -> torch.Tensor:
+        """Align weights to the left of the loss shape without expanding it."""
+        weights = torch.as_tensor(sample_weight, device=loss.device, dtype=loss.dtype)
+        while weights.ndim > loss.ndim and weights.shape[-1] == 1:
+            weights = weights.squeeze(-1)
+        if weights.ndim > loss.ndim or any(
+            weight_dim not in (1, loss_dim) for weight_dim, loss_dim in zip(weights.shape, loss.shape)
+        ):
+            raise ValueError(f"sample_weight shape {tuple(weights.shape)} cannot weight loss shape {tuple(loss.shape)}.")
+        return weights.reshape((*weights.shape, *((1,) * (loss.ndim - weights.ndim))))
+
+    @staticmethod
+    def _prepare_jacobian_sample_weight(inputs: torch.Tensor, sample_weight: Any) -> Optional[torch.Tensor]:
+        if sample_weight is None:
+            return None
+        weights = torch.as_tensor(sample_weight, device=inputs.device)
+        if weights.ndim == 0:
+            return weights
+        if weights.shape[0] not in (1, inputs.shape[0]):
+            raise ValueError(f"sample_weight leading dimension must be 1 or the batch size ({inputs.shape[0]}).")
+        return weights.expand(inputs.shape[0], *weights.shape[1:])
+
     def _compute_jacobian_loop(
         self,
         model: nn.Module,
@@ -190,6 +219,7 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
             return torch.zeros(batch_size, 0, device=inputs.device, dtype=dtype)
 
         jacobian = torch.zeros(batch_size, num_params, device=inputs.device, dtype=dtype)
+        batch_weights = self._prepare_jacobian_sample_weight(inputs, sample_weight)
 
         for i in range(batch_size):
             model.zero_grad()
@@ -199,8 +229,9 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
             predictions = model(input_sample)
             loss = loss_function(predictions, target_sample)
 
-            if sample_weight is not None:
-                loss = loss * sample_weight[i]
+            if batch_weights is not None:
+                weights_for_sample = batch_weights[i:i+1] if batch_weights.ndim else batch_weights
+                loss = loss * self.broadcast_sample_weight(loss, weights_for_sample)
 
             loss = self.ensure_per_sample_loss(loss).sum()
             loss.backward(retain_graph=i < batch_size - 1)
@@ -240,10 +271,14 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         base_buffers: Dict[str, torch.Tensor] = dict(model.named_buffers())
         watched_values = tuple(base_parameters[name] for name in watched_parameter_names)
 
+        batch_weights = self._prepare_jacobian_sample_weight(inputs, sample_weight)
+        batched_weights = batch_weights is not None and batch_weights.ndim > 0
+
         def single_sample_loss(
             watched_tensors: Tuple[torch.Tensor, ...],
             input_sample: torch.Tensor,
             target_sample: torch.Tensor,
+            weights_for_sample: Optional[torch.Tensor],
         ) -> torch.Tensor:
             params = dict(base_parameters)
             params.update(zip(watched_parameter_names, watched_tensors))
@@ -253,37 +288,16 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
                 (input_sample.unsqueeze(0),),
             )
             loss = loss_function(predictions, target_sample.unsqueeze(0))
-            loss = self.ensure_per_sample_loss(loss)
-            return loss.sum()
+            if weights_for_sample is not None:
+                if batched_weights:
+                    weights_for_sample = weights_for_sample.unsqueeze(0)
+                loss = loss * self.broadcast_sample_weight(loss, weights_for_sample)
+            return self.ensure_per_sample_loss(loss).sum()
 
-        def single_sample_weighted_loss(
-            watched_tensors: Tuple[torch.Tensor, ...],
-            input_sample: torch.Tensor,
-            target_sample: torch.Tensor,
-            sample_weight_sample: torch.Tensor,
-        ) -> torch.Tensor:
-            params = dict(base_parameters)
-            params.update(zip(watched_parameter_names, watched_tensors))
-            predictions = torch.func.functional_call(
-                model,
-                (params, base_buffers),
-                (input_sample.unsqueeze(0),),
-            )
-            loss = loss_function(predictions, target_sample.unsqueeze(0))
-            loss = loss * sample_weight_sample
-            loss = self.ensure_per_sample_loss(loss)
-            return loss.sum()
-
-        if sample_weight is None:
-            per_sample_grads = torch.vmap(
-                torch.func.grad(single_sample_loss),
-                in_dims=(None, 0, 0),
-            )(watched_values, inputs, targets)
-        else:
-            per_sample_grads = torch.vmap(
-                torch.func.grad(single_sample_weighted_loss),
-                in_dims=(None, 0, 0, 0),
-            )(watched_values, inputs, targets, sample_weight)
+        per_sample_grads = torch.vmap(
+            torch.func.grad(single_sample_loss),
+            in_dims=(None, 0, 0, 0 if batched_weights else None),
+        )(watched_values, inputs, targets, batch_weights)
 
         return torch.cat([grad.reshape(batch_size, -1) for grad in per_sample_grads], dim=1)
 
@@ -620,6 +634,11 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         """
         children = list(model.children())
         return children if children else [model]
+
+    def get_named_layers(self, model: nn.Module, recursive: bool = False) -> List[Tuple[str, nn.Module]]:
+        if recursive:
+            return [(name, layer) for name, layer in model.named_modules() if name] or [("", model)]
+        return list(model.named_children()) or [("", model)]
 
     def forward(self, model: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
         """Run forward pass on a model."""
@@ -1057,6 +1076,18 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
     def get_dtype(self, tensor: torch.Tensor) -> Any:
         """Get the dtype of a tensor."""
         return tensor.dtype
+
+    def to_cpu(self, tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.cpu()
+
+    def to_device(self, tensor: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+        return tensor.to(device=reference.device)
+
+    def eigh(self, tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        return torch.linalg.eigh(tensor)  # pylint: disable=not-callable
+
+    def float64_dtype(self) -> Any:
+        return torch.float64
 
     def float32_dtype(self) -> Any:
         """Return the float32 dtype for the framework."""
