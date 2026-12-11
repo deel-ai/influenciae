@@ -54,10 +54,6 @@ from ..types import DatasetLike, LossFunction, Tensor
 from ..utils.partitioning import (
     atomic_write_directory,
     chunk_items,
-    cleanup_partition_dir,
-    make_partition_dir,
-    merge_tensor_partitions_from_disk,
-    write_tensor_partition_to_disk,
 )
 from .backend import BaseBackend
 from .model_wrappers import BaseInfluenceModel
@@ -65,9 +61,6 @@ from .model_wrappers import BaseInfluenceModel
 
 _FACTOR_CHECKPOINT_SCHEMA_VERSION = 3
 _FACTOR_CHECKPOINT_METADATA_FILE = "metadata.json"
-_CAPTURE_SEMANTICS_VERSION = "preactivation_per_example_v3"
-_KFAC_LOCATION_SCALING = "expand"
-_TRUE_FISHER_SCORE_SEMANTICS = "distribution_nll_v3"
 
 
 def _no_grad_context(backend: BaseBackend) -> Any:
@@ -367,20 +360,6 @@ def _validate_checkpoint_compatibility(
             "Recompute factors with overwrite_factors=True."
         )
 
-    capture_semantics = metadata.get("capture_semantics")
-    if capture_semantics != _CAPTURE_SEMANTICS_VERSION:
-        raise ValueError(
-            "Factor checkpoint capture_semantics mismatch: "
-            f"expected '{_CAPTURE_SEMANTICS_VERSION}', got {capture_semantics!r}."
-        )
-
-    location_scaling = metadata.get("kfac_location_scaling")
-    if location_scaling != _KFAC_LOCATION_SCALING:
-        raise ValueError(
-            "Factor checkpoint kfac_location_scaling mismatch: "
-            f"expected '{_KFAC_LOCATION_SCALING}', got {location_scaling!r}."
-        )
-
     method = metadata.get("method")
     if method != expected_method:
         raise ValueError(
@@ -395,12 +374,6 @@ def _validate_checkpoint_compatibility(
         )
 
     if expected_fisher_type == "true":
-        score_semantics = metadata.get("true_fisher_score_semantics")
-        if score_semantics != _TRUE_FISHER_SCORE_SEMANTICS:
-            raise ValueError(
-                "Factor checkpoint true_fisher_score_semantics mismatch: "
-                f"expected '{_TRUE_FISHER_SCORE_SEMANTICS}', got {score_semantics!r}."
-            )
         expected_loss_config = _extract_true_fisher_loss_config(
             model.loss_function,
             model.backend,
@@ -1130,17 +1103,6 @@ class KroneckerFactors:
     offload_activations_to_cpu
         If ``True``, captured activations and derivatives are moved to CPU
         before accumulation and brought back to the compute device when needed.
-    data_partition_size
-        Optional number of batches per data partition.
-    accumulator_offload_mode
-        Accumulator checkpoint mode used at data-partition boundaries:
-        ``"none"`` (default), ``"memory"``, or ``"disk"``.
-    accumulator_offload_dir
-        Optional directory where temporary disk-offload partition files are
-        stored when ``accumulator_offload_mode="disk"``.
-    keep_accumulator_offload_artifacts
-        If ``True``, keep temporary disk-offload partition files after factor
-        computation. Otherwise they are removed.
     """
 
     def __init__(
@@ -1152,42 +1114,45 @@ class KroneckerFactors:
         fisher_type: str = "empirical",
         module_partition_size: Optional[int] = None,
         offload_activations_to_cpu: bool = False,
-        data_partition_size: Optional[int] = None,
-        accumulator_offload_mode: str = "none",
-        accumulator_offload_dir: Optional[str] = None,
-        keep_accumulator_offload_artifacts: bool = False,
     ):
-        self.backend = backend
-        self.model = model
-        self.layer_map = layer_map
         if fisher_type not in ("empirical", "true"):
             raise ValueError("fisher_type must be either 'empirical' or 'true'.")
         if module_partition_size is not None and module_partition_size <= 0:
             raise ValueError("module_partition_size must be a strictly positive integer or None.")
-        if data_partition_size is not None and data_partition_size <= 0:
-            raise ValueError("data_partition_size must be a strictly positive integer or None.")
-        if accumulator_offload_mode not in ("none", "memory", "disk"):
-            raise ValueError(
-                "accumulator_offload_mode must be one of 'none', 'memory', or 'disk'."
-            )
 
         for info in layer_map.layers_info:
             validate_layer_capture_support(info, backend)
         if fisher_type == "true":
-            self._validate_true_fisher_loss(model.loss_function)
+            _extract_true_fisher_loss_config(model.loss_function, backend)
 
+        self._init_common_attributes(
+            model=model,
+            backend=backend,
+            layer_map=layer_map,
+            fisher_type=fisher_type,
+            module_partition_size=module_partition_size,
+            offload_activations_to_cpu=offload_activations_to_cpu,
+        )
+        self._compute_factors(train_dataset)
+
+    def _init_common_attributes(
+        self,
+        model: BaseInfluenceModel,
+        backend: BaseBackend,
+        layer_map: LayerParameterMap,
+        fisher_type: str,
+        module_partition_size: Optional[int],
+        offload_activations_to_cpu: bool,
+    ) -> None:
+        """Initialize shared instance attributes for both fresh and loaded factors."""
+        self.backend = backend
+        self.model = model
+        self.layer_map = layer_map
         self.fisher_type = fisher_type
         self.module_partition_size = module_partition_size
         self.offload_activations_to_cpu = offload_activations_to_cpu
-        self.data_partition_size = data_partition_size
-        self.accumulator_offload_mode = accumulator_offload_mode
-        self.accumulator_offload_dir = accumulator_offload_dir
-        self.keep_accumulator_offload_artifacts = keep_accumulator_offload_artifacts
-        self._factor_checkpoint: Optional[Dict[str, Any]] = None
         self.A: Dict[int, Tensor] = {}  # layer_idx -> A factor
         self.G: Dict[int, Tensor] = {}  # layer_idx -> G factor
-
-        self._compute_factors(train_dataset)
 
     @staticmethod
     def checkpoint_exists(path: str) -> bool:
@@ -1199,11 +1164,6 @@ class KroneckerFactors:
         """Build common checkpoint metadata payload."""
         return {
             "schema_version": _FACTOR_CHECKPOINT_SCHEMA_VERSION,
-            "capture_semantics": _CAPTURE_SEMANTICS_VERSION,
-            "kfac_location_scaling": _KFAC_LOCATION_SCALING,
-            "true_fisher_score_semantics": (
-                _TRUE_FISHER_SCORE_SEMANTICS if self.fisher_type == "true" else None
-            ),
             "true_fisher_loss_config": (
                 _extract_true_fisher_loss_config(self.model.loss_function, self.backend)
                 if self.fisher_type == "true"
@@ -1215,22 +1175,31 @@ class KroneckerFactors:
             "layer_collection": self.layer_map.layer_collection,
             "module_partition_size": self.module_partition_size,
             "offload_activations_to_cpu": bool(self.offload_activations_to_cpu),
-            "data_partition_size": self.data_partition_size,
             "layers": _serialize_layer_infos(self.layer_map.layers_info),
         }
 
-    def save_to_dir(self, path: str) -> None:
-        """Serialize computed K-FAC factors to *path*."""
+    def _save_factor_tensors(
+        self,
+        path: str,
+        method: str,
+        tensor_getter: Callable[[int], Optional[Dict[str, Tensor]]],
+        extra_metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Atomically serialize per-layer factor tensors and metadata to *path*."""
 
         def _writer(tmp_dir: str) -> None:
-            metadata = self._build_checkpoint_metadata(method="kfac")
+            metadata = self._build_checkpoint_metadata(method=method)
+            if extra_metadata:
+                metadata.update(extra_metadata)
+
             for layer_entry in metadata["layers"]:
                 layer_idx = int(layer_entry["layer_idx"])
-                if layer_idx not in self.A or layer_idx not in self.G:
+                tensors = tensor_getter(layer_idx)
+                if tensors is None:
                     continue
 
                 tensor_entries = {}
-                for tensor_name, tensor in (("A", self.A[layer_idx]), ("G", self.G[layer_idx])):
+                for tensor_name, tensor in tensors.items():
                     tensor_array = np.asarray(self.backend.to_numpy(tensor))
                     file_name = f"{tensor_name}_layer_{layer_idx}.npy"
                     np.save(os.path.join(tmp_dir, file_name), tensor_array, allow_pickle=False)
@@ -1242,6 +1211,63 @@ class KroneckerFactors:
 
         atomic_write_directory(path, _writer, prefix=".tmp_kfac_")
 
+    @staticmethod
+    def _load_checkpoint_tensors(
+        model: BaseInfluenceModel,
+        backend: BaseBackend,
+        layer_map: LayerParameterMap,
+        path: str,
+        method: str,
+        fisher_type: str,
+        required_tensor_names: Tuple[str, ...],
+        reference_tensor: Optional[Tensor],
+        expected_n_ekfac_samples: Optional[int] = None,
+    ) -> Dict[int, Dict[str, Tensor]]:
+        """Validate checkpoint metadata and load per-layer tensors onto the compute device."""
+        metadata = _read_checkpoint_metadata(path)
+        _validate_checkpoint_compatibility(
+            metadata=metadata,
+            expected_method=method,
+            expected_fisher_type=fisher_type,
+            model=model,
+            layer_map=layer_map,
+            expected_n_ekfac_samples=expected_n_ekfac_samples,
+        )
+
+        loaded_by_layer: Dict[int, Dict[str, Tensor]] = {}
+        for layer_entry in metadata["layers"]:
+            tensors = layer_entry.get("tensors")
+            if not isinstance(tensors, dict):
+                continue
+
+            layer_idx = int(layer_entry["layer_idx"])
+            missing_names = [name for name in required_tensor_names if name not in tensors]
+            if missing_names:
+                raise ValueError(
+                    f"Invalid {method.upper()} checkpoint metadata for layer {layer_idx}: "
+                    f"missing tensors {missing_names}."
+                )
+
+            loaded_by_layer[layer_idx] = {
+                name: _load_tensor_from_checkpoint(
+                    backend, path, layer_idx, name, tensors[name], reference_tensor
+                )
+                for name in required_tensor_names
+            }
+        return loaded_by_layer
+
+    def save_to_dir(self, path: str) -> None:
+        """Serialize computed K-FAC factors to *path*."""
+        self._save_factor_tensors(
+            path=path,
+            method="kfac",
+            tensor_getter=lambda idx: (
+                {"A": self.A[idx], "G": self.G[idx]}
+                if idx in self.A and idx in self.G
+                else None
+            ),
+        )
+
     @classmethod
     def load_from_dir(
         cls,
@@ -1252,70 +1278,30 @@ class KroneckerFactors:
         fisher_type: str = "empirical",
         module_partition_size: Optional[int] = None,
         offload_activations_to_cpu: bool = False,
-        data_partition_size: Optional[int] = None,
-        accumulator_offload_mode: str = "none",
-        accumulator_offload_dir: Optional[str] = None,
-        keep_accumulator_offload_artifacts: bool = False,
     ) -> "KroneckerFactors":
         """Load precomputed K-FAC factors from *path* without recomputing."""
-        if accumulator_offload_mode not in ("none", "memory", "disk"):
-            raise ValueError(
-                "accumulator_offload_mode must be one of 'none', 'memory', or 'disk'."
-            )
-
-        metadata = _read_checkpoint_metadata(path)
-        _validate_checkpoint_compatibility(
-            metadata=metadata,
-            expected_method="kfac",
-            expected_fisher_type=fisher_type,
-            model=model,
-            layer_map=layer_map,
-        )
-
         instance = cls.__new__(cls)
-        instance.backend = backend
-        instance.model = model
-        instance.layer_map = layer_map
-        instance.fisher_type = fisher_type
-        instance.module_partition_size = module_partition_size
-        instance.offload_activations_to_cpu = offload_activations_to_cpu
-        instance.data_partition_size = data_partition_size
-        instance.accumulator_offload_mode = accumulator_offload_mode
-        instance.accumulator_offload_dir = accumulator_offload_dir
-        instance.keep_accumulator_offload_artifacts = keep_accumulator_offload_artifacts
-        instance._factor_checkpoint = None
-        instance.A = {}
-        instance.G = {}
-
-        reference_tensor = instance._get_device_reference_tensor()
-        for layer_entry in metadata["layers"]:
-            tensors = layer_entry.get("tensors")
-            if not isinstance(tensors, dict):
-                continue
-
-            layer_idx = int(layer_entry["layer_idx"])
-            if "A" not in tensors or "G" not in tensors:
-                raise ValueError(
-                    f"Invalid checkpoint metadata for layer {layer_idx}: both 'A' and 'G' tensors are required."
-                )
-
-            instance.A[layer_idx] = _load_tensor_from_checkpoint(
-                backend,
-                path,
-                layer_idx,
-                "A",
-                tensors["A"],
-                reference_tensor,
-            )
-            instance.G[layer_idx] = _load_tensor_from_checkpoint(
-                backend,
-                path,
-                layer_idx,
-                "G",
-                tensors["G"],
-                reference_tensor,
-            )
-
+        instance._init_common_attributes(
+            model=model,
+            backend=backend,
+            layer_map=layer_map,
+            fisher_type=fisher_type,
+            module_partition_size=module_partition_size,
+            offload_activations_to_cpu=offload_activations_to_cpu,
+        )
+        loaded_by_layer = cls._load_checkpoint_tensors(
+            model=model,
+            backend=backend,
+            layer_map=layer_map,
+            path=path,
+            method="kfac",
+            fisher_type=fisher_type,
+            required_tensor_names=("A", "G"),
+            reference_tensor=instance._get_device_reference_tensor(),
+        )
+        for layer_idx, tensors in loaded_by_layer.items():
+            instance.A[layer_idx] = tensors["A"]
+            instance.G[layer_idx] = tensors["G"]
         return instance
 
     def _validate_true_fisher_loss(self, loss_function: LossFunction) -> None:
@@ -1341,30 +1327,9 @@ class KroneckerFactors:
             return model_weights[0]
         return None
 
-    def _checkpoint_factor_accumulators(
-        self,
-        a_sums: Dict[int, Tensor],
-        g_sums: Dict[int, Tensor],
-        a_weights_per_layer: Dict[int, float],
-        n_examples_per_layer: Dict[int, int],
-    ) -> None:
-        """Store in-memory factor checkpoint state at data-partition boundaries."""
-        self._factor_checkpoint = {
-            "mode": "memory",
-            "a_sums": a_sums,
-            "g_sums": g_sums,
-            "a_weights_per_layer": a_weights_per_layer,
-            "n_examples_per_layer": n_examples_per_layer,
-            "n_rows_per_layer": n_examples_per_layer,
-        }
-
     # ------------------------------------------------------------------
     # True Fisher NLL & mask/weight helpers
     # ------------------------------------------------------------------
-
-    def _broadcast_weights_to_loss_pytorch(self, loss_tensor: Any, weights: Any) -> Any:
-        """Broadcast non-negative sample/position weights to match *loss_tensor*."""
-        return cast(Any, self.backend).broadcast_sample_weight(loss_tensor, weights)
 
     def _broadcast_weights_to_loss_tensorflow(self, loss_tensor: Any, weights: Any) -> Any:
         """Broadcast non-negative sample/position weights to match *loss_tensor*."""
@@ -1626,7 +1591,7 @@ class KroneckerFactors:
             raise AssertionError("Unreachable true Fisher loss branch.")
 
         if sample_weight is not None:
-            w = self._broadcast_weights_to_loss_pytorch(per_elem_nll, sample_weight).detach()
+            w = cast(Any, self.backend).broadcast_sample_weight(per_elem_nll, sample_weight).detach()
             if bool(torch.any(w < 0)):
                 raise ValueError("sample_weight must be non-negative when fisher_type='true'.")
             # Scaling the score by sqrt(w) makes E[g g^T] linear in w (and 0 where w == 0).
@@ -1845,7 +1810,7 @@ class KroneckerFactors:
             else:
                 loss = model.loss_function(predictions, y_true)
                 if sample_weight is not None:
-                    w = self._broadcast_weights_to_loss_pytorch(loss, sample_weight)
+                    w = cast(Any, backend).broadcast_sample_weight(loss, sample_weight)
                     loss = loss * w
                 loss_ps: Any = backend.ensure_per_sample_loss(loss)
                 total_loss = loss_ps.sum()
@@ -2205,215 +2170,119 @@ class KroneckerFactors:
         g_sums: Dict[int, Tensor] = {}
         a_weights_per_layer: Dict[int, float] = {}
         n_examples_per_layer: Dict[int, int] = {}
+        dataset_seen_forward_layers: Set[int] = set()
+        total_batches = 0
 
-        partition_batch_count = 0
-        partition_idx = 0
-        partition_paths: List[str] = []
-        partition_dir: Optional[str] = None
-        if self.accumulator_offload_mode == "disk":
-            partition_dir = make_partition_dir("kfac_accumulators", base_dir=self.accumulator_offload_dir)
+        for batch in train_dataset:
+            total_batches += 1
+            batch_tuple = tuple(batch) if isinstance(batch, (list, tuple)) else (batch,)
+            model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
+            model_batch_size = _infer_batch_size(model_inp, y_true, backend)
 
-        def _flush_partition_to_checkpoint() -> None:
-            nonlocal a_sums, g_sums, a_weights_per_layer, n_examples_per_layer, partition_idx
-            if not a_sums:
-                return
-
-            if self.accumulator_offload_mode == "memory":
-                self._checkpoint_factor_accumulators(
-                    a_sums, g_sums, a_weights_per_layer, n_examples_per_layer
-                )
-                return
-
-            if self.accumulator_offload_mode != "disk":
-                return
-
-            if partition_dir is None:
-                raise RuntimeError("partition_dir is required for disk accumulator offload mode.")
-
-            a_weight_tensors = {
-                idx: backend.convert_to_tensor(np.asarray([val], dtype=np.float64))
-                for idx, val in a_weights_per_layer.items()
-            }
-            partition_path = write_tensor_partition_to_disk(
-                backend=backend,
-                partition_dir=partition_dir,
-                partition_idx=partition_idx,
-                tensors={
-                    "a_sums": a_sums,
-                    "g_sums": g_sums,
-                    "a_weights": a_weight_tensors,
-                },
-                n_rows_per_layer=n_examples_per_layer,
+            invocations = self._capture_batch_invocations(
+                model_inp, y_true, sample_weight, layer_infos
             )
-            partition_idx += 1
-            partition_paths.append(partition_path)
-            self._factor_checkpoint = {
-                "mode": "disk",
-                "partition_dir": partition_dir,
-                "partition_files": list(partition_paths),
-            }
-
-            a_sums = {}
-            g_sums = {}
-            a_weights_per_layer = {}
-            n_examples_per_layer = {}
-
-        try:
-            dataset_seen_forward_layers: Set[int] = set()
-            total_batches = 0
-            for batch in train_dataset:
-                total_batches += 1
-                batch_tuple = tuple(batch) if isinstance(batch, (list, tuple)) else (batch,)
-                model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
-                model_batch_size = _infer_batch_size(model_inp, y_true, backend)
-
-                invocations = self._capture_batch_invocations(
-                    model_inp, y_true, sample_weight, layer_infos
-                )
-                dataset_seen_forward_layers.update(invocations)
-
-                with _no_grad_context(backend):
-                    for info in layer_infos:
-                        idx = info.layer_idx
-                        if idx not in invocations:
-                            continue
-
-                        batch_a_sum: Optional[Tensor] = None
-                        batch_g_sum: Optional[Tensor] = None
-                        batch_a_weight = 0.0
-                        batch_examples: Optional[int] = None
-
-                        for a_raw, g_raw in invocations[idx]:
-                            if self.offload_activations_to_cpu:
-                                a = backend.to_device(a_raw, reference=device_reference)
-                                g = backend.to_device(g_raw, reference=device_reference)
-                            else:
-                                a = a_raw
-                                g = g_raw
-                            a = _detach_tensor(backend, a)
-                            g = _detach_tensor(backend, g)
-
-                            a_3d, g_3d, pos_shape = self._prepare_invocation_3d(info, a, g)
-                            b_sz = _to_int(backend.get_batch_size(a_3d))
-                            _validate_invocation_batch_size(info, b_sz, model_batch_size)
-                            n_pos = int(backend.tensor_shape(a_3d)[1])
-                            if batch_examples is None:
-                                batch_examples = b_sz
-
-                            pos_w = self._build_position_weights_for_invocation(
-                                info=info,
-                                batch_size=b_sz,
-                                n_positions=n_pos,
-                                pos_shape=pos_shape,
-                                sample_weight=sample_weight,
-                                y_true=y_true,
-                                loss_function=model.loss_function,
-                                reference_tensor=a_3d,
-                            )
-
-                            a_flat = backend.reshape(a_3d, (b_sz * n_pos, info.n_in_eff))
-                            g_flat = backend.reshape(g_3d, (b_sz * n_pos, info.n_out))
-
-                            if pos_w is not None:
-                                w_flat = backend.reshape(pos_w, (b_sz * n_pos, 1))
-                                zeros_w = backend.zeros_like(w_flat)
-                                if self.fisher_type == "true":
-                                    # Weight A linearly by w_flat (and zero out masked entries)
-                                    w_pos = backend.maximum(w_flat, zeros_w)
-                                    a_weighted = a_flat * backend.sqrt(w_pos)
-                                    inv_a_weight = float(np.asarray(backend.to_numpy(backend.reduce_sum(w_pos))))
-                                else:
-                                    # Empirical Fisher: exclude masked positions (w == 0) from A and count.
-                                    # Backprop already routes the masked loss derivative into g_flat.
-                                    active_mask = backend.cast(w_flat > zeros_w, backend.get_dtype(a_flat))
-                                    a_weighted = a_flat * active_mask
-                                    inv_a_weight = float(np.asarray(backend.to_numpy(backend.reduce_sum(active_mask))))
-                            else:
-                                a_weighted = a_flat
-                                inv_a_weight = float(b_sz * n_pos)
-
-                            a_cov = backend.matmul(backend.transpose(a_weighted), a_weighted)
-                            g_cov = backend.matmul(backend.transpose(g_flat), g_flat)
-
-                            batch_a_sum = a_cov if batch_a_sum is None else (batch_a_sum + a_cov)
-                            batch_g_sum = g_cov if batch_g_sum is None else (batch_g_sum + g_cov)
-                            batch_a_weight += inv_a_weight
-
-                        if batch_a_sum is None or batch_g_sum is None or batch_examples is None:
-                            continue
-
-                        a_weights_per_layer[idx] = a_weights_per_layer.get(idx, 0.0) + batch_a_weight
-                        n_examples_per_layer[idx] = n_examples_per_layer.get(idx, 0) + batch_examples
-
-                        if idx not in a_sums:
-                            a_sums[idx] = batch_a_sum
-                            g_sums[idx] = batch_g_sum
-                        else:
-                            a_sums[idx] = a_sums[idx] + batch_a_sum
-                            g_sums[idx] = g_sums[idx] + batch_g_sum
-
-                partition_batch_count += 1
-                if self.data_partition_size is not None and partition_batch_count >= self.data_partition_size:
-                    _flush_partition_to_checkpoint()
-                    partition_batch_count = 0
-
-            if backend.framework.value == "tensorflow":
-                _check_forward_capture_coverage(layer_infos, dataset_seen_forward_layers, total_batches)
-
-            if self.data_partition_size is not None and partition_batch_count > 0:
-                _flush_partition_to_checkpoint()
-
-            if self.accumulator_offload_mode == "disk":
-                _flush_partition_to_checkpoint()
+            dataset_seen_forward_layers.update(invocations)
 
             with _no_grad_context(backend):
-                if self.accumulator_offload_mode == "disk":
-                    merged_tensors, merged_examples = merge_tensor_partitions_from_disk(
-                        partition_paths,
-                        tensor_names=("a_sums", "g_sums", "a_weights"),
-                    )
+                for info in layer_infos:
+                    idx = info.layer_idx
+                    if idx not in invocations:
+                        continue
 
-                    for info in layer_infos:
-                        idx = info.layer_idx
-                        if idx not in merged_tensors["a_sums"]:
-                            continue
+                    batch_a_sum: Optional[Tensor] = None
+                    batch_g_sum: Optional[Tensor] = None
+                    batch_a_weight = 0.0
+                    batch_examples: Optional[int] = None
 
-                        n_examples = merged_examples.get(idx, 0)
-                        if n_examples <= 0:
-                            continue
-                        a_weight_total = float(
-                            np.asarray(merged_tensors["a_weights"][idx]).reshape(-1)[0]
-                        ) if idx in merged_tensors["a_weights"] else float(n_examples)
-                        if a_weight_total <= 0.0:
-                            a_factor = np.zeros_like(merged_tensors["a_sums"][idx])
-                            g_factor = np.zeros_like(merged_tensors["g_sums"][idx])
+                    for a_raw, g_raw in invocations[idx]:
+                        if self.offload_activations_to_cpu:
+                            a = backend.to_device(a_raw, reference=device_reference)
+                            g = backend.to_device(g_raw, reference=device_reference)
                         else:
-                            a_factor = merged_tensors["a_sums"][idx] / a_weight_total
-                            g_factor = merged_tensors["g_sums"][idx] / float(n_examples)
+                            a = a_raw
+                            g = g_raw
+                        a = _detach_tensor(backend, a)
+                        g = _detach_tensor(backend, g)
 
-                        a_tensor = backend.to_device(backend.convert_to_tensor(a_factor), reference=device_reference)
-                        g_tensor = backend.to_device(backend.convert_to_tensor(g_factor), reference=device_reference)
+                        a_3d, g_3d, pos_shape = self._prepare_invocation_3d(info, a, g)
+                        b_sz = _to_int(backend.get_batch_size(a_3d))
+                        _validate_invocation_batch_size(info, b_sz, model_batch_size)
+                        n_pos = int(backend.tensor_shape(a_3d)[1])
+                        if batch_examples is None:
+                            batch_examples = b_sz
 
-                        self.A[idx] = self._symmetrize_matrix(a_tensor)
-                        self.G[idx] = self._symmetrize_matrix(g_tensor)
+                        pos_w = self._build_position_weights_for_invocation(
+                            info=info,
+                            batch_size=b_sz,
+                            n_positions=n_pos,
+                            pos_shape=pos_shape,
+                            sample_weight=sample_weight,
+                            y_true=y_true,
+                            loss_function=model.loss_function,
+                            reference_tensor=a_3d,
+                        )
+
+                        a_flat = backend.reshape(a_3d, (b_sz * n_pos, info.n_in_eff))
+                        g_flat = backend.reshape(g_3d, (b_sz * n_pos, info.n_out))
+
+                        if pos_w is not None:
+                            w_flat = backend.reshape(pos_w, (b_sz * n_pos, 1))
+                            zeros_w = backend.zeros_like(w_flat)
+                            if self.fisher_type == "true":
+                                # Weight A linearly by w_flat (and zero out masked entries)
+                                w_pos = backend.maximum(w_flat, zeros_w)
+                                a_weighted = a_flat * backend.sqrt(w_pos)
+                                inv_a_weight = float(np.asarray(backend.to_numpy(backend.reduce_sum(w_pos))))
+                            else:
+                                # Empirical Fisher: exclude masked positions (w == 0) from A and count.
+                                # Backprop already routes the masked loss derivative into g_flat.
+                                active_mask = backend.cast(w_flat > zeros_w, backend.get_dtype(a_flat))
+                                a_weighted = a_flat * active_mask
+                                inv_a_weight = float(np.asarray(backend.to_numpy(backend.reduce_sum(active_mask))))
+                        else:
+                            a_weighted = a_flat
+                            inv_a_weight = float(b_sz * n_pos)
+
+                        a_cov = backend.matmul(backend.transpose(a_weighted), a_weighted)
+                        g_cov = backend.matmul(backend.transpose(g_flat), g_flat)
+
+                        batch_a_sum = a_cov if batch_a_sum is None else (batch_a_sum + a_cov)
+                        batch_g_sum = g_cov if batch_g_sum is None else (batch_g_sum + g_cov)
+                        batch_a_weight += inv_a_weight
+
+                    if batch_a_sum is None or batch_g_sum is None or batch_examples is None:
+                        continue
+
+                    a_weights_per_layer[idx] = a_weights_per_layer.get(idx, 0.0) + batch_a_weight
+                    n_examples_per_layer[idx] = n_examples_per_layer.get(idx, 0) + batch_examples
+
+                    if idx not in a_sums:
+                        a_sums[idx] = batch_a_sum
+                        g_sums[idx] = batch_g_sum
+                    else:
+                        a_sums[idx] = a_sums[idx] + batch_a_sum
+                        g_sums[idx] = g_sums[idx] + batch_g_sum
+
+        if backend.framework.value == "tensorflow":
+            _check_forward_capture_coverage(layer_infos, dataset_seen_forward_layers, total_batches)
+
+        with _no_grad_context(backend):
+            for info in layer_infos:
+                idx = info.layer_idx
+                if idx not in a_sums:
+                    continue
+
+                n_examples = n_examples_per_layer.get(idx, 0)
+                if n_examples <= 0:
+                    continue
+                a_weight_total = a_weights_per_layer.get(idx, 0.0)
+                if a_weight_total <= 0.0:
+                    self.A[idx] = backend.zeros_like(a_sums[idx])
+                    self.G[idx] = backend.zeros_like(g_sums[idx])
                 else:
-                    for info in layer_infos:
-                        idx = info.layer_idx
-                        if idx not in a_sums:
-                            continue
-
-                        n_examples = n_examples_per_layer.get(idx, 0)
-                        if n_examples <= 0:
-                            continue
-                        a_weight_total = a_weights_per_layer.get(idx, 0.0)
-                        if a_weight_total <= 0.0:
-                            self.A[idx] = backend.zeros_like(a_sums[idx])
-                            self.G[idx] = backend.zeros_like(g_sums[idx])
-                        else:
-                            self.A[idx] = self._symmetrize_matrix(a_sums[idx] / a_weight_total)
-                            self.G[idx] = self._symmetrize_matrix(g_sums[idx] / float(n_examples))
-        finally:
-            cleanup_partition_dir(partition_dir, keep_artifacts=self.keep_accumulator_offload_artifacts)
+                    self.A[idx] = self._symmetrize_matrix(a_sums[idx] / a_weight_total)
+                    self.G[idx] = self._symmetrize_matrix(g_sums[idx] / float(n_examples))
 
 
 # ---------------------------------------------------------------------------
@@ -2442,10 +2311,6 @@ class EKFACFactors(KroneckerFactors):
         fisher_type: str = "empirical",
         module_partition_size: Optional[int] = None,
         offload_activations_to_cpu: bool = False,
-        data_partition_size: Optional[int] = None,
-        accumulator_offload_mode: str = "none",
-        accumulator_offload_dir: Optional[str] = None,
-        keep_accumulator_offload_artifacts: bool = False,
     ):
         if n_ekfac_samples is not None and n_ekfac_samples <= 0:
             raise ValueError("n_ekfac_samples must be a strictly positive integer or None.")
@@ -2457,10 +2322,6 @@ class EKFACFactors(KroneckerFactors):
             fisher_type=fisher_type,
             module_partition_size=module_partition_size,
             offload_activations_to_cpu=offload_activations_to_cpu,
-            data_partition_size=data_partition_size,
-            accumulator_offload_mode=accumulator_offload_mode,
-            accumulator_offload_dir=accumulator_offload_dir,
-            keep_accumulator_offload_artifacts=keep_accumulator_offload_artifacts,
         )
 
         self.Q_A: Dict[int, Tensor] = {}
@@ -2484,50 +2345,32 @@ class EKFACFactors(KroneckerFactors):
                 self.Lambda_G[idx] = lam_g
 
         self.Lambda_corrected: Dict[int, Tensor] = {}
-        self._corrected_checkpoint: Optional[Dict[str, Any]] = None
         self.n_ekfac_samples = n_ekfac_samples
         self._estimate_corrected_eigenvalues(train_dataset, n_ekfac_samples)
 
     def save_to_dir(self, path: str) -> None:
         """Serialize computed EK-FAC factors to *path*."""
 
-        def _writer(tmp_dir: str) -> None:
-            metadata = self._build_checkpoint_metadata(method="ekfac")
-            metadata["n_ekfac_samples"] = self.n_ekfac_samples
+        def _get_layer_tensors(idx: int) -> Optional[Dict[str, Tensor]]:
+            factor_maps = (
+                ("A", self.A),
+                ("G", self.G),
+                ("Q_A", self.Q_A),
+                ("Q_G", self.Q_G),
+                ("Lambda_A", self.Lambda_A),
+                ("Lambda_G", self.Lambda_G),
+                ("Lambda_corrected", self.Lambda_corrected),
+            )
+            if not all(idx in mapping for _, mapping in factor_maps):
+                return None
+            return {name: mapping[idx] for name, mapping in factor_maps}
 
-            for layer_entry in metadata["layers"]:
-                layer_idx = int(layer_entry["layer_idx"])
-                if layer_idx not in self.A or layer_idx not in self.G:
-                    continue
-                if layer_idx not in self.Q_A or layer_idx not in self.Q_G:
-                    continue
-                if layer_idx not in self.Lambda_A or layer_idx not in self.Lambda_G:
-                    continue
-                if layer_idx not in self.Lambda_corrected:
-                    continue
-
-                tensors = {
-                    "A": self.A[layer_idx],
-                    "G": self.G[layer_idx],
-                    "Q_A": self.Q_A[layer_idx],
-                    "Q_G": self.Q_G[layer_idx],
-                    "Lambda_A": self.Lambda_A[layer_idx],
-                    "Lambda_G": self.Lambda_G[layer_idx],
-                    "Lambda_corrected": self.Lambda_corrected[layer_idx],
-                }
-
-                tensor_entries = {}
-                for tensor_name, tensor in tensors.items():
-                    tensor_array = np.asarray(self.backend.to_numpy(tensor))
-                    file_name = f"{tensor_name}_layer_{layer_idx}.npy"
-                    np.save(os.path.join(tmp_dir, file_name), tensor_array, allow_pickle=False)
-                    tensor_entries[tensor_name] = _make_tensor_metadata(file_name, tensor_array)
-
-                layer_entry["tensors"] = tensor_entries
-
-            _write_checkpoint_metadata(tmp_dir, metadata)
-
-        atomic_write_directory(path, _writer, prefix=".tmp_kfac_")
+        self._save_factor_tensors(
+            path=path,
+            method="ekfac",
+            tensor_getter=_get_layer_tensors,
+            extra_metadata={"n_ekfac_samples": self.n_ekfac_samples},
+        )
 
     @classmethod
     def load_from_dir(
@@ -2539,96 +2382,44 @@ class EKFACFactors(KroneckerFactors):
         fisher_type: str = "empirical",
         module_partition_size: Optional[int] = None,
         offload_activations_to_cpu: bool = False,
-        data_partition_size: Optional[int] = None,
-        accumulator_offload_mode: str = "none",
-        accumulator_offload_dir: Optional[str] = None,
-        keep_accumulator_offload_artifacts: bool = False,
         n_ekfac_samples: Optional[int] = None,
     ) -> "EKFACFactors":
         """Load precomputed EK-FAC factors from *path* without recomputing."""
-        if accumulator_offload_mode not in ("none", "memory", "disk"):
-            raise ValueError(
-                "accumulator_offload_mode must be one of 'none', 'memory', or 'disk'."
-            )
-
-        metadata = _read_checkpoint_metadata(path)
-        _validate_checkpoint_compatibility(
-            metadata=metadata,
-            expected_method="ekfac",
-            expected_fisher_type=fisher_type,
-            model=model,
-            layer_map=layer_map,
-            expected_n_ekfac_samples=n_ekfac_samples,
-        )
-
         instance = cls.__new__(cls)
-        instance.backend = backend
-        instance.model = model
-        instance.layer_map = layer_map
-        instance.fisher_type = fisher_type
-        instance.module_partition_size = module_partition_size
-        instance.offload_activations_to_cpu = offload_activations_to_cpu
-        instance.data_partition_size = data_partition_size
-        instance.accumulator_offload_mode = accumulator_offload_mode
-        instance.accumulator_offload_dir = accumulator_offload_dir
-        instance.keep_accumulator_offload_artifacts = keep_accumulator_offload_artifacts
-        instance._factor_checkpoint = None
-
-        instance.A = {}
-        instance.G = {}
+        instance._init_common_attributes(
+            model=model,
+            backend=backend,
+            layer_map=layer_map,
+            fisher_type=fisher_type,
+            module_partition_size=module_partition_size,
+            offload_activations_to_cpu=offload_activations_to_cpu,
+        )
         instance.Q_A = {}
         instance.Lambda_A = {}
         instance.Q_G = {}
         instance.Lambda_G = {}
         instance.Lambda_corrected = {}
-        instance._corrected_checkpoint = None
         instance.n_ekfac_samples = n_ekfac_samples
 
-        reference_tensor = instance._get_device_reference_tensor()
-        required_tensor_names = (
-            "A",
-            "G",
-            "Q_A",
-            "Q_G",
-            "Lambda_A",
-            "Lambda_G",
-            "Lambda_corrected",
+        loaded_by_layer = cls._load_checkpoint_tensors(
+            model=model,
+            backend=backend,
+            layer_map=layer_map,
+            path=path,
+            method="ekfac",
+            fisher_type=fisher_type,
+            required_tensor_names=("A", "G", "Q_A", "Q_G", "Lambda_A", "Lambda_G", "Lambda_corrected"),
+            reference_tensor=instance._get_device_reference_tensor(),
+            expected_n_ekfac_samples=n_ekfac_samples,
         )
-
-        for layer_entry in metadata["layers"]:
-            tensors = layer_entry.get("tensors")
-            if not isinstance(tensors, dict):
-                continue
-
-            layer_idx = int(layer_entry["layer_idx"])
-            missing_names = [name for name in required_tensor_names if name not in tensors]
-            if missing_names:
-                raise ValueError(
-                    f"Invalid EK-FAC checkpoint metadata for layer {layer_idx}: "
-                    f"missing tensors {missing_names}."
-                )
-
-            instance.A[layer_idx] = _load_tensor_from_checkpoint(
-                backend, path, layer_idx, "A", tensors["A"], reference_tensor
-            )
-            instance.G[layer_idx] = _load_tensor_from_checkpoint(
-                backend, path, layer_idx, "G", tensors["G"], reference_tensor
-            )
-            instance.Q_A[layer_idx] = _load_tensor_from_checkpoint(
-                backend, path, layer_idx, "Q_A", tensors["Q_A"], reference_tensor
-            )
-            instance.Q_G[layer_idx] = _load_tensor_from_checkpoint(
-                backend, path, layer_idx, "Q_G", tensors["Q_G"], reference_tensor
-            )
-            instance.Lambda_A[layer_idx] = _load_tensor_from_checkpoint(
-                backend, path, layer_idx, "Lambda_A", tensors["Lambda_A"], reference_tensor
-            )
-            instance.Lambda_G[layer_idx] = _load_tensor_from_checkpoint(
-                backend, path, layer_idx, "Lambda_G", tensors["Lambda_G"], reference_tensor
-            )
-            instance.Lambda_corrected[layer_idx] = _load_tensor_from_checkpoint(
-                backend, path, layer_idx, "Lambda_corrected", tensors["Lambda_corrected"], reference_tensor
-            )
+        for layer_idx, tensors in loaded_by_layer.items():
+            instance.A[layer_idx] = tensors["A"]
+            instance.G[layer_idx] = tensors["G"]
+            instance.Q_A[layer_idx] = tensors["Q_A"]
+            instance.Q_G[layer_idx] = tensors["Q_G"]
+            instance.Lambda_A[layer_idx] = tensors["Lambda_A"]
+            instance.Lambda_G[layer_idx] = tensors["Lambda_G"]
+            instance.Lambda_corrected[layer_idx] = tensors["Lambda_corrected"]
 
         return instance
 
@@ -2642,19 +2433,6 @@ class EKFACFactors(KroneckerFactors):
                 n_ekfac_samples,
                 layer_partition,
             )
-
-    def _checkpoint_corrected_accumulators(
-        self,
-        corrected_sums: Dict[int, Tensor],
-        n_examples_per_layer: Dict[int, int],
-    ) -> None:
-        """Store in-memory EK-FAC checkpoint state at data-partition boundaries."""
-        self._corrected_checkpoint = {
-            "mode": "memory",
-            "corrected_sums": corrected_sums,
-            "n_examples_per_layer": n_examples_per_layer,
-            "n_rows_per_layer": n_examples_per_layer,
-        }
 
     def _estimate_corrected_eigenvalues_for_layer_partition(
         self,
@@ -2673,190 +2451,111 @@ class EKFACFactors(KroneckerFactors):
         device_reference = self._get_device_reference_tensor()
 
         corrected_sums: Dict[int, Tensor] = {}
-        n_examples_per_layer: Dict[int, int] = {}
         n_samples = 0
 
-        partition_batch_count = 0
-        partition_idx = 0
-        partition_paths: List[str] = []
-        partition_dir: Optional[str] = None
-        if self.accumulator_offload_mode == "disk":
-            partition_dir = make_partition_dir("ekfac_accumulators", base_dir=self.accumulator_offload_dir)
+        for batch in train_dataset:
+            batch_tuple = tuple(batch) if isinstance(batch, (list, tuple)) else (batch,)
+            model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
+            batch_size = _infer_batch_size(model_inp, y_true, backend)
+            if n_ekfac_samples is not None:
+                remaining = n_ekfac_samples - n_samples
+                if batch_size > remaining:
+                    model_inp = _slice_batch_leading_axis(model_inp, remaining)
+                    y_true = _slice_batch_leading_axis(y_true, remaining)
+                    sample_weight = _slice_batch_leading_axis(sample_weight, remaining)
+                    batch_size = remaining
+            n_samples += batch_size
 
-        def _flush_partition_to_checkpoint() -> None:
-            nonlocal corrected_sums, n_examples_per_layer, partition_idx
-            if not corrected_sums:
-                return
-
-            if self.accumulator_offload_mode == "memory":
-                self._checkpoint_corrected_accumulators(corrected_sums, n_examples_per_layer)
-                return
-
-            if self.accumulator_offload_mode != "disk":
-                return
-
-            if partition_dir is None:
-                raise RuntimeError("partition_dir is required for disk accumulator offload mode.")
-
-            partition_path = write_tensor_partition_to_disk(
-                backend=backend,
-                partition_dir=partition_dir,
-                partition_idx=partition_idx,
-                tensors={"corrected_sums": corrected_sums},
-                n_rows_per_layer=n_examples_per_layer,
+            invocations = self._capture_batch_invocations(
+                model_inp, y_true, sample_weight, layer_infos
             )
-            partition_idx += 1
-            partition_paths.append(partition_path)
-            self._corrected_checkpoint = {
-                "mode": "disk",
-                "partition_dir": partition_dir,
-                "partition_files": list(partition_paths),
-            }
-
-            corrected_sums = {}
-            n_examples_per_layer = {}
-
-        try:
-            for batch in train_dataset:
-                batch_tuple = tuple(batch) if isinstance(batch, (list, tuple)) else (batch,)
-                model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
-                batch_size = _infer_batch_size(model_inp, y_true, backend)
-                if n_ekfac_samples is not None:
-                    remaining = n_ekfac_samples - n_samples
-                    if batch_size > remaining:
-                        model_inp = _slice_batch_leading_axis(model_inp, remaining)
-                        y_true = _slice_batch_leading_axis(y_true, remaining)
-                        sample_weight = _slice_batch_leading_axis(sample_weight, remaining)
-                        batch_size = remaining
-                n_samples += batch_size
-
-                invocations = self._capture_batch_invocations(
-                    model_inp, y_true, sample_weight, layer_infos
-                )
-
-                with _no_grad_context(backend):
-                    for info in layer_infos:
-                        idx = info.layer_idx
-                        if idx not in invocations or idx not in self.Q_A:
-                            continue
-
-                        q_a = self.Q_A[idx]
-                        q_g = self.Q_G[idx]
-                        q_g_t = backend.transpose(q_g)
-
-                        a_parts: List[Tensor] = []
-                        g_parts: List[Tensor] = []
-                        layer_batch_size: Optional[int] = None
-
-                        for a_raw, g_raw in invocations[idx]:
-                            if self.offload_activations_to_cpu:
-                                a = backend.to_device(a_raw, reference=device_reference)
-                                g = backend.to_device(g_raw, reference=device_reference)
-                            else:
-                                a = a_raw
-                                g = g_raw
-                            a = _detach_tensor(backend, a)
-                            g = _detach_tensor(backend, g)
-
-                            a_3d, g_3d, _ = self._prepare_invocation_3d(info, a, g)
-                            b_sz = _to_int(backend.get_batch_size(a_3d))
-                            _validate_invocation_batch_size(info, b_sz, batch_size)
-                            if layer_batch_size is None:
-                                layer_batch_size = b_sz
-
-                            # Backprop already routes masked loss derivatives into g_3d;
-                            # never re-mask g_3d using output-coordinate masks.
-                            a_parts.append(a_3d)
-                            g_parts.append(g_3d)
-
-                        if not a_parts or layer_batch_size is None:
-                            continue
-
-                        if len(a_parts) == 1:
-                            a_seq = a_parts[0]
-                            g_seq = g_parts[0]
-                        else:
-                            a_seq = backend.concat(a_parts, axis=1)
-                            g_seq = backend.concat(g_parts, axis=1)
-
-                        total_positions = int(backend.tensor_shape(a_seq)[1])
-                        if total_positions == 1:
-                            # Single position and single invocation: no cross-position terms,
-                            # so (Q_G^T (g a^T) Q_A)^2 = (Q_G^T g)^2 (Q_A^T a)^2 without
-                            # materializing a (B, n_out, n_in_eff) tensor.
-                            a_2d = backend.squeeze(a_seq, axis=1)
-                            g_2d = backend.squeeze(g_seq, axis=1)
-                            a_rot = backend.matmul(a_2d, q_a)
-                            g_rot = backend.matmul(g_2d, q_g)
-                            batch_sum = backend.matmul(
-                                backend.transpose(backend.multiply(g_rot, g_rot)),
-                                backend.multiply(a_rot, a_rot),
-                            )
-                        else:
-                            # Multiple positions or repeated calls: sum per example first
-                            # M_s = sum_{c,t} delta_{s,c,t} a_{s,c,t}^T  -> (B, n_out, n_in_eff)
-                            # then rotate once per example: Q_G^T M_s Q_A.
-                            per_example_grad = backend.einsum("bto,bti->boi", g_seq, a_seq)
-                            rotated = backend.matmul(backend.matmul(q_g_t, per_example_grad), q_a)
-                            batch_sum = backend.reduce_sum(backend.multiply(rotated, rotated), axis=0)
-
-                        n_examples_per_layer[idx] = n_examples_per_layer.get(idx, 0) + layer_batch_size
-                        if idx not in corrected_sums:
-                            corrected_sums[idx] = batch_sum
-                        else:
-                            corrected_sums[idx] = corrected_sums[idx] + batch_sum
-
-                partition_batch_count += 1
-                if self.data_partition_size is not None and partition_batch_count >= self.data_partition_size:
-                    _flush_partition_to_checkpoint()
-                    partition_batch_count = 0
-
-                if n_ekfac_samples is not None and n_samples >= n_ekfac_samples:
-                    break
-
-            if self.data_partition_size is not None and partition_batch_count > 0:
-                _flush_partition_to_checkpoint()
-
-            if self.accumulator_offload_mode == "disk":
-                _flush_partition_to_checkpoint()
 
             with _no_grad_context(backend):
-                if self.accumulator_offload_mode == "disk":
-                    merged_tensors, _ = merge_tensor_partitions_from_disk(
-                        partition_paths,
-                        tensor_names=("corrected_sums",),
-                    )
-                    merged_corrected = merged_tensors["corrected_sums"]
+                for info in layer_infos:
+                    idx = info.layer_idx
+                    if idx not in invocations or idx not in self.Q_A:
+                        continue
 
-                    for info in layer_infos:
-                        idx = info.layer_idx
-                        if idx not in merged_corrected:
-                            continue
-                        corrected_array = merged_corrected[idx] / float(n_samples)
-                        corrected_tensor = backend.to_device(
-                            backend.convert_to_tensor(corrected_array),
-                            reference=device_reference,
+                    q_a = self.Q_A[idx]
+                    q_g = self.Q_G[idx]
+                    q_g_t = backend.transpose(q_g)
+
+                    a_parts: List[Tensor] = []
+                    g_parts: List[Tensor] = []
+
+                    for a_raw, g_raw in invocations[idx]:
+                        if self.offload_activations_to_cpu:
+                            a = backend.to_device(a_raw, reference=device_reference)
+                            g = backend.to_device(g_raw, reference=device_reference)
+                        else:
+                            a = a_raw
+                            g = g_raw
+                        a = _detach_tensor(backend, a)
+                        g = _detach_tensor(backend, g)
+
+                        a_3d, g_3d, _ = self._prepare_invocation_3d(info, a, g)
+                        b_sz = _to_int(backend.get_batch_size(a_3d))
+                        _validate_invocation_batch_size(info, b_sz, batch_size)
+
+                        # Backprop already routes masked loss derivatives into g_3d;
+                        # never re-mask g_3d using output-coordinate masks.
+                        a_parts.append(a_3d)
+                        g_parts.append(g_3d)
+
+                    if not a_parts:
+                        continue
+
+                    if len(a_parts) == 1:
+                        a_seq = a_parts[0]
+                        g_seq = g_parts[0]
+                    else:
+                        a_seq = backend.concat(a_parts, axis=1)
+                        g_seq = backend.concat(g_parts, axis=1)
+
+                    total_positions = int(backend.tensor_shape(a_seq)[1])
+                    if total_positions == 1:
+                        # Single position and single invocation: no cross-position terms,
+                        # so (Q_G^T (g a^T) Q_A)^2 = (Q_G^T g)^2 (Q_A^T a)^2 without
+                        # materializing a (B, n_out, n_in_eff) tensor.
+                        a_2d = backend.squeeze(a_seq, axis=1)
+                        g_2d = backend.squeeze(g_seq, axis=1)
+                        a_rot = backend.matmul(a_2d, q_a)
+                        g_rot = backend.matmul(g_2d, q_g)
+                        batch_sum = backend.matmul(
+                            backend.transpose(backend.multiply(g_rot, g_rot)),
+                            backend.multiply(a_rot, a_rot),
                         )
-                        self.Lambda_corrected[idx] = backend.reshape(corrected_tensor, (-1,))
+                    else:
+                        # Multiple positions or repeated calls: sum per example first
+                        # M_s = sum_{c,t} delta_{s,c,t} a_{s,c,t}^T  -> (B, n_out, n_in_eff)
+                        # then rotate once per example: Q_G^T M_s Q_A.
+                        per_example_grad = backend.einsum("bto,bti->boi", g_seq, a_seq)
+                        rotated = backend.matmul(backend.matmul(q_g_t, per_example_grad), q_a)
+                        batch_sum = backend.reduce_sum(backend.multiply(rotated, rotated), axis=0)
+
+                    if idx not in corrected_sums:
+                        corrected_sums[idx] = batch_sum
+                    else:
+                        corrected_sums[idx] = corrected_sums[idx] + batch_sum
+
+            if n_ekfac_samples is not None and n_samples >= n_ekfac_samples:
+                break
+
+        with _no_grad_context(backend):
+            if n_samples <= 0:
+                return
+            for info in layer_infos:
+                idx = info.layer_idx
+                if idx not in self.Q_A:
+                    continue
+                if idx in corrected_sums:
+                    corrected_factor = corrected_sums[idx] / float(n_samples)
+                    self.Lambda_corrected[idx] = backend.reshape(corrected_factor, (-1,))
                 else:
-                    for info in layer_infos:
-                        idx = info.layer_idx
-                        if idx not in corrected_sums:
-                            continue
-                        corrected_factor = corrected_sums[idx] / float(n_samples)
-                        self.Lambda_corrected[idx] = backend.reshape(corrected_factor, (-1,))
-
-                if n_samples > 0:
-                    for info in layer_infos:
-                        idx = info.layer_idx
-                        if idx not in self.Q_A or idx in self.Lambda_corrected:
-                            continue
-                        # The full-data fit observed this layer, but the correction
-                        # subset did not use it, so each selected gradient was zero.
-                        q_a = self.Q_A[idx]
-                        self.Lambda_corrected[idx] = backend.to_device(
-                            backend.zeros((info.n_out * info.n_in_eff,), dtype=backend.get_dtype(q_a)),
-                            reference=q_a,
-                        )
-        finally:
-            cleanup_partition_dir(partition_dir, keep_artifacts=self.keep_accumulator_offload_artifacts)
+                    # The full-data fit observed this layer, but the correction
+                    # subset did not use it, so each selected gradient was zero.
+                    q_a = self.Q_A[idx]
+                    self.Lambda_corrected[idx] = backend.to_device(
+                        backend.zeros((info.n_out * info.n_in_eff,), dtype=backend.get_dtype(q_a)),
+                        reference=q_a,
+                    )

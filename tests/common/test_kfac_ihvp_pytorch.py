@@ -783,20 +783,6 @@ def test_invalid_partition_sizes_raise(seed):
             module_partition_size=0,
         )
 
-    with pytest.raises(ValueError, match="data_partition_size"):
-        KfacIHVP(
-            influence_model,
-            train_loader,
-            data_partition_size=0,
-        )
-
-    with pytest.raises(ValueError, match="accumulator_offload_mode"):
-        KfacIHVP(
-            influence_model,
-            train_loader,
-            accumulator_offload_mode="invalid",
-        )
-
 def test_kfac_memory_options_match_baseline(seed):
     """K-FAC memory partitioning options should preserve results."""
     model = _make_simple_mlp_with_bias(seed=seed)
@@ -811,10 +797,7 @@ def test_kfac_memory_options_match_baseline(seed):
         damping=1e-3,
         module_partition_size=1,
         offload_activations_to_cpu=True,
-        data_partition_size=2,
-        accumulator_offload_mode="memory",
     )
-    assert partitioned.factors._factor_checkpoint is not None
 
     for info in baseline.layer_map.layers_info:
         idx = info.layer_idx
@@ -861,11 +844,7 @@ def test_ekfac_memory_options_match_baseline(seed):
         n_ekfac_samples=24,
         module_partition_size=1,
         offload_activations_to_cpu=True,
-        data_partition_size=2,
-        accumulator_offload_mode="memory",
     )
-    assert partitioned.factors._factor_checkpoint is not None
-    assert partitioned.factors._corrected_checkpoint is not None
 
     for info in baseline.layer_map.layers_info:
         idx = info.layer_idx
@@ -885,92 +864,6 @@ def test_ekfac_memory_options_match_baseline(seed):
         rtol=1e-5,
         atol=1e-7,
     )
-
-def test_kfac_disk_offload_matches_baseline(seed, tmp_path):
-    """K-FAC disk accumulator offload should preserve results."""
-    model = _make_simple_mlp_with_bias(seed=seed)
-    loss_fn = nn.MSELoss(reduction="none")
-    train_loader = _make_dataset(n_samples=24, n_features=4, n_outputs=2, seed=432, batch_size=4)
-
-    influence_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
-    baseline = KfacIHVP(influence_model, train_loader, damping=1e-3)
-    partitioned = KfacIHVP(
-        influence_model,
-        train_loader,
-        damping=1e-3,
-        module_partition_size=1,
-        offload_activations_to_cpu=True,
-        data_partition_size=2,
-        accumulator_offload_mode="disk",
-        accumulator_offload_dir=str(tmp_path / "kfac_disk_offload"),
-        keep_accumulator_offload_artifacts=True,
-    )
-
-    assert partitioned.factors._factor_checkpoint is not None
-    assert partitioned.factors._factor_checkpoint["mode"] == "disk"
-    partition_files = partitioned.factors._factor_checkpoint["partition_files"]
-    assert partition_files
-    for partition_file in partition_files:
-        assert os.path.isfile(partition_file)
-
-    for info in baseline.layer_map.layers_info:
-        idx = info.layer_idx
-        assert torch.allclose(
-            baseline.factors.A[idx],
-            partitioned.factors.A[idx],
-            rtol=1e-6,
-            atol=1e-8,
-        )
-        assert torch.allclose(
-            baseline.factors.G[idx],
-            partitioned.factors.G[idx],
-            rtol=1e-6,
-            atol=1e-8,
-        )
-
-def test_ekfac_disk_offload_matches_baseline(seed, tmp_path):
-    """EK-FAC disk accumulator offload should preserve results."""
-    model = _make_simple_mlp_with_bias(seed=seed)
-    loss_fn = nn.MSELoss(reduction="none")
-    train_loader = _make_dataset(n_samples=24, n_features=4, n_outputs=2, seed=876, batch_size=4)
-
-    influence_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
-    baseline = EkfacIHVP(
-        influence_model,
-        train_loader,
-        damping=1e-3,
-        n_ekfac_samples=24,
-    )
-    partitioned = EkfacIHVP(
-        influence_model,
-        train_loader,
-        damping=1e-3,
-        n_ekfac_samples=24,
-        module_partition_size=1,
-        offload_activations_to_cpu=True,
-        data_partition_size=2,
-        accumulator_offload_mode="disk",
-        accumulator_offload_dir=str(tmp_path / "ekfac_disk_offload"),
-        keep_accumulator_offload_artifacts=True,
-    )
-
-    assert partitioned.factors._factor_checkpoint is not None
-    assert partitioned.factors._factor_checkpoint["mode"] == "disk"
-    assert partitioned.factors._corrected_checkpoint is not None
-    assert partitioned.factors._corrected_checkpoint["mode"] == "disk"
-    for partition_file in partitioned.factors._factor_checkpoint["partition_files"]:
-        assert os.path.isfile(partition_file)
-    for partition_file in partitioned.factors._corrected_checkpoint["partition_files"]:
-        assert os.path.isfile(partition_file)
-
-    for info in baseline.layer_map.layers_info:
-        idx = info.layer_idx
-        assert torch.allclose(
-            baseline.factors.Lambda_corrected[idx],
-            partitioned.factors.Lambda_corrected[idx],
-            rtol=1e-6,
-            atol=1e-8,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1551,7 +1444,7 @@ def test_masked_curvature_and_public_scoring_oracle_pytorch():
         KfacIHVP(flat_inf, rev_loader, damping=damping)
 
 
-def test_zero_active_weight_block_and_small_eig_stability_pytorch(tmp_path):
+def test_zero_active_weight_block_and_small_eig_stability_pytorch():
     """All-masked blocks must materialize zero curvature (scalar damping=0.25 -> IHVP=4) and handle relative damping."""
     from deel.influenciae.common.inverse_hessian_vector_product import _safe_inverse_eigenvalues
 
@@ -1566,37 +1459,20 @@ def test_zero_active_weight_block_and_small_eig_stability_pytorch(tmp_path):
 
     v = torch.eye(inf_model.nb_params, dtype=torch.float64)
 
-    for offload_mode in ("none", "disk"):
-        offload_dir = str(tmp_path / f"zero_{offload_mode}") if offload_mode == "disk" else None
-        kfac = KfacIHVP(
-            inf_model,
-            loader,
-            damping=0.25,
-            data_partition_size=1,
-            accumulator_offload_mode=offload_mode,
-            accumulator_offload_dir=offload_dir,
-        )
-        assert 0 in kfac.factors.A and 0 in kfac.factors.G
-        np.testing.assert_allclose(kfac.factors.A[0].numpy(), np.zeros((3, 3)), atol=1e-12)
-        np.testing.assert_allclose(kfac.factors.G[0].numpy(), np.zeros((2, 2)), atol=1e-12)
-        np.testing.assert_allclose(kfac.precondition_gradient(v).numpy(), 4.0 * np.eye(inf_model.nb_params), atol=1e-12)
+    kfac = KfacIHVP(inf_model, loader, damping=0.25)
+    assert 0 in kfac.factors.A and 0 in kfac.factors.G
+    np.testing.assert_allclose(kfac.factors.A[0].numpy(), np.zeros((3, 3)), atol=1e-12)
+    np.testing.assert_allclose(kfac.factors.G[0].numpy(), np.zeros((2, 2)), atol=1e-12)
+    np.testing.assert_allclose(kfac.precondition_gradient(v).numpy(), 4.0 * np.eye(inf_model.nb_params), atol=1e-12)
 
-        ekfac_scalar = EkfacIHVP(
-            inf_model,
-            loader,
-            damping=0.25,
-            damping_mode="scalar",
-            data_partition_size=1,
-            accumulator_offload_mode=offload_mode,
-            accumulator_offload_dir=offload_dir,
-        )
-        assert 0 in ekfac_scalar.factors.Lambda_corrected
-        np.testing.assert_allclose(ekfac_scalar.factors.Lambda_corrected[0].numpy(), np.zeros(6), atol=1e-12)
-        np.testing.assert_allclose(
-            ekfac_scalar.precondition_gradient(v).numpy(),
-            4.0 * np.eye(inf_model.nb_params),
-            atol=1e-12,
-        )
+    ekfac_scalar = EkfacIHVP(inf_model, loader, damping=0.25, damping_mode="scalar")
+    assert 0 in ekfac_scalar.factors.Lambda_corrected
+    np.testing.assert_allclose(ekfac_scalar.factors.Lambda_corrected[0].numpy(), np.zeros(6), atol=1e-12)
+    np.testing.assert_allclose(
+        ekfac_scalar.precondition_gradient(v).numpy(),
+        4.0 * np.eye(inf_model.nb_params),
+        atol=1e-12,
+    )
 
     ekfac_rel_zero = EkfacIHVP(inf_model, loader, damping_mode="relative", singular_block_policy="zero")
     np.testing.assert_allclose(

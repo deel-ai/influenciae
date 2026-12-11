@@ -186,8 +186,6 @@ def test_kfac_factory(tmp_path):
         layer_collection="recursive",
         module_partition_size=1,
         offload_activations_to_cpu=True,
-        data_partition_size=2,
-        accumulator_offload_mode="memory",
         factors_path=factors_path,
         overwrite_factors=True,
     )
@@ -198,8 +196,6 @@ def test_kfac_factory(tmp_path):
     assert ihvp_from_factory.layer_map.layer_collection == "recursive"
     assert ihvp_from_factory.factors.module_partition_size == 1
     assert ihvp_from_factory.factors.offload_activations_to_cpu
-    assert ihvp_from_factory.factors.data_partition_size == 2
-    assert ihvp_from_factory.factors.accumulator_offload_mode == "memory"
     assert ihvp_from_factory.factors_path == factors_path
     assert ihvp_from_factory.overwrite_factors
 
@@ -226,8 +222,6 @@ def test_ekfac_factory(tmp_path):
         layer_collection="recursive",
         module_partition_size=1,
         offload_activations_to_cpu=True,
-        data_partition_size=2,
-        accumulator_offload_mode="memory",
         factors_path=factors_path,
         overwrite_factors=True,
     )
@@ -238,7 +232,5 @@ def test_ekfac_factory(tmp_path):
     assert ihvp_from_factory.layer_map.layer_collection == "recursive"
     assert ihvp_from_factory.factors.module_partition_size == 1
     assert ihvp_from_factory.factors.offload_activations_to_cpu
-    assert ihvp_from_factory.factors.data_partition_size == 2
-    assert ihvp_from_factory.factors.accumulator_offload_mode == "memory"
     assert ihvp_from_factory.factors_path == factors_path
     assert ihvp_from_factory.overwrite_factors

@@ -599,16 +599,13 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
     ) -> Tensor:
         """Compute exact train-side RelatIF norms reusing already-computed training gradients."""
         backend = self._backend
+        precond_modules: Optional[Dict[int, Tensor]] = None
         if module_tensors is not None and hasattr(self.ihvp_calculator, "precondition_module_gradients"):
             precond_modules = cast(Any, self.ihvp_calculator).precondition_module_gradients(module_tensors)
-            sq_norm_sum = self._accumulate_module_ihvp_sq_norms(precond_modules, None)
-            if sq_norm_sum is None:
-                batch_size = backend.get_batch_size(train_grads)
-                return backend.to_device(backend.zeros((batch_size,), dtype=score_dtype), reference=train_grads)
-            return backend.cast(backend.sqrt(sq_norm_sum), score_dtype)
-
-        if hasattr(self.ihvp_calculator, "precondition_gradient_per_module"):
+        elif hasattr(self.ihvp_calculator, "precondition_gradient_per_module"):
             precond_modules = cast(Any, self.ihvp_calculator).precondition_gradient_per_module(train_grads)
+
+        if precond_modules is not None:
             sq_norm_sum = self._accumulate_module_ihvp_sq_norms(precond_modules, None)
             if sq_norm_sum is None:
                 batch_size = backend.get_batch_size(train_grads)
