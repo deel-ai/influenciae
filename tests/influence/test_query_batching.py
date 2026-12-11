@@ -603,3 +603,115 @@ def test_top_k_both_orders_and_streaming_memory_bound_tf():
     peak_large = _measure_stream_peak(25)
     # 5x more training batches must stay well below linear growth (within GC noise floor)
     assert peak_large < max(peak_small * 2.5, peak_small + 1024 * 1024)
+
+
+# ---------------------------------------------------------------------------
+# Tier 1 regression tests: RelatIF normalization, disk retry, SVD dtype spy
+# ---------------------------------------------------------------------------
+
+def test_relatif_normalization_tiny_and_zero_gradients_tf(monkeypatch):
+    """Train-side, dense query-side, and module-partitioned query-side must agree on tiny and zero grads."""
+    calc, _, _ = _make_factorized_calc(EkfacIHVP, normalize=True)
+
+    rng = np.random.default_rng(123)
+    x_normal_0 = rng.standard_normal((1, 4)).astype(np.float32)
+    y_normal_0 = rng.standard_normal((1, 2)).astype(np.float32)
+    x_tiny = (np.array([[1.0, -0.5, 0.25, -0.75]], dtype=np.float32) * np.float32(1e-15))
+    y_tiny = np.array([[1.0, -1.0]], dtype=np.float32)
+    x_zero = np.zeros((1, 4), dtype=np.float32)
+    y_zero = np.zeros((1, 2), dtype=np.float32)
+    x_normal_1 = rng.standard_normal((1, 4)).astype(np.float32)
+    y_normal_1 = rng.standard_normal((1, 2)).astype(np.float32)
+
+    x_special = np.concatenate([x_normal_0, x_tiny, x_zero, x_normal_1], axis=0)
+    y_special = np.concatenate([y_normal_0, y_tiny, y_zero, y_normal_1], axis=0)
+    special_train_ds = tf.data.Dataset.from_tensor_slices((x_special, y_special)).batch(4)
+
+    x_test = rng.standard_normal((4, 4)).astype(np.float32)
+    y_test = rng.standard_normal((4, 2)).astype(np.float32)
+    test_ds = tf.data.Dataset.from_tensor_slices((x_test, y_test)).batch(2)
+
+    # Confirm sample 1 truly has 0 < ||H^{-1} g|| < 1e-12 and sample 2 has exact 0 norm.
+    raw_ihvp = calc.ihvp_calculator._compute_ihvp_single_batch(
+        (tf.constant(x_special), tf.constant(y_special))
+    )
+    raw_norms = tf.norm(raw_ihvp, axis=0).numpy()
+    assert 0.0 < raw_norms[1] < 1e-12
+    assert raw_norms[2] == 0.0
+
+    standard = _collect_standard_scores(calc, test_ds, special_train_ds)
+
+    # Dense query-side: check agreement and no repeated differentiation
+    jac_calls = 0
+    orig_jac = calc.model.batch_jacobian_tensor
+
+    def spy_jac(*args, **kwargs):
+        nonlocal jac_calls
+        jac_calls += 1
+        return orig_jac(*args, **kwargs)
+
+    monkeypatch.setattr(calc.model, "batch_jacobian_tensor", spy_jac)
+    cfg_dense = QueryBatchingConfig(query_gradient_accumulation_steps=2)
+    dense_query = _collect_query_batched_scores(calc, test_ds, special_train_ds, cfg_dense)
+    assert jac_calls == 2 + 1  # 2 query batches + 1 train batch (reused for norm)
+    monkeypatch.setattr(calc.model, "batch_jacobian_tensor", orig_jac)
+
+    # Module-partitioned query-side: check agreement and no repeated differentiation
+    subset_calls = []
+    orig_compute_jac = calc._backend.compute_jacobian
+
+    def spy_compute_jac(model, weights, *args, **kwargs):
+        subset_calls.append(len(weights))
+        return orig_compute_jac(model, weights, *args, **kwargs)
+
+    monkeypatch.setattr(calc._backend, "compute_jacobian", spy_compute_jac)
+    cfg_part = QueryBatchingConfig(
+        query_gradient_low_rank=10,
+        query_gradient_accumulation_steps=2,
+        score_module_partitions=2,
+    )
+    partitioned_query = _collect_query_batched_scores(calc, test_ds, special_train_ds, cfg_part)
+    total_watched = len(calc.model.weights)
+    assert len([c for c in subset_calls if c < total_watched]) == 1 * 2  # 1 train batch * 2 partitions
+
+    for mat in (standard, dense_query, partitioned_query):
+        assert np.all(np.isfinite(mat))
+        np.testing.assert_array_equal(mat[:, 2], 0.0)
+        assert np.max(np.abs(mat[:, 1])) > 1e-2
+
+    np.testing.assert_allclose(dense_query, standard, atol=_ATOL, rtol=1e-4)
+    np.testing.assert_allclose(partitioned_query, standard, atol=_ATOL, rtol=1e-4)
+
+    # Also verify the non-per-module precondition_gradient norm branch via ExactIHVP
+    calc_exact, _, _ = _make_calc(normalize=True)
+    x_sp_ex = np.concatenate([
+        rng.standard_normal((1, 3)).astype(np.float32),
+        np.array([[1.0, -0.5, 0.25]], dtype=np.float32) * np.float32(1e-15),
+        np.zeros((1, 3), dtype=np.float32),
+    ], axis=0)
+    y_sp_ex = np.concatenate([
+        rng.standard_normal((1, 2)).astype(np.float32),
+        np.array([[1.0, -1.0]], dtype=np.float32),
+        np.zeros((1, 2), dtype=np.float32),
+    ], axis=0)
+    sp_ex_ds = tf.data.Dataset.from_tensor_slices((x_sp_ex, y_sp_ex)).batch(3)
+    test_ex_ds = tf.data.Dataset.from_tensor_slices((
+        rng.standard_normal((4, 3)).astype(np.float32),
+        rng.standard_normal((4, 2)).astype(np.float32),
+    )).batch(2)
+
+    raw_ex_norms = tf.norm(
+        calc_exact.ihvp_calculator._compute_ihvp_single_batch((tf.constant(x_sp_ex), tf.constant(y_sp_ex))),
+        axis=0,
+    ).numpy()
+    assert 0.0 < raw_ex_norms[1] < 1e-12
+    assert raw_ex_norms[2] == 0.0
+
+    std_ex = _collect_standard_scores(calc_exact, test_ex_ds, sp_ex_ds)
+    qry_ex = _collect_query_batched_scores(calc_exact, test_ex_ds, sp_ex_ds)
+    assert np.all(np.isfinite(std_ex))
+    assert np.all(np.isfinite(qry_ex))
+    np.testing.assert_array_equal(std_ex[:, 2], 0.0)
+    np.testing.assert_array_equal(qry_ex[:, 2], 0.0)
+    assert np.max(np.abs(std_ex[:, 1])) > 1e-2
+    np.testing.assert_allclose(qry_ex, std_ex, atol=_ATOL, rtol=1e-4)

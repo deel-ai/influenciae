@@ -217,6 +217,26 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
 
         self.normalize: bool = normalize
 
+    def _apply_zero_safe_normalization(self, values: Tensor, norms: Tensor) -> Tensor:
+        """Divide columns of *values* by *norms*, returning exact 0 wherever norm == 0.
+
+        Shared zero-safe RelatIF normalization policy for train-side vectors
+        ``(nb_params, n_train)`` and query-side score matrices ``(n_query, n_train)``.
+        Whenever ``norm > 0``, divides by the exact ``norm`` without clamping;
+        whenever ``norm == 0``, explicitly returns ``0`` without producing ``NaN``.
+        """
+        backend = self._backend
+        value_dtype = backend.get_dtype(values)
+        norms_cast = backend.to_device(backend.cast(norms, value_dtype), reference=values)
+        zeros = backend.zeros_like(norms_cast)
+        ones = backend.ones_like(norms_cast)
+        nonzero_mask = backend.cast(norms_cast > zeros, value_dtype)
+        safe_norms = norms_cast * nonzero_mask + (ones - nonzero_mask)
+        if backend.tensor_ndim(values) > backend.tensor_ndim(norms_cast):
+            safe_norms = backend.expand_dims(safe_norms, axis=0)
+            nonzero_mask = backend.expand_dims(nonzero_mask, axis=0)
+        return (values / safe_norms) * nonzero_mask
+
     def _normalize_if_needed(self, v: Tensor) -> Tensor:
         """
         Normalize the input vector if the normalize property is True. If False, do nothing
@@ -232,7 +252,8 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
             The normalized vector if the normalize property is True, otherwise the input vector
         """
         if self.normalize:
-            v = self._backend.normalize(v, axis=0, keepdims=True)
+            norms = self._backend.norm(v, axis=0)
+            v = self._apply_zero_safe_normalization(v, norms)
         return v
 
     def _compute_influence_vector(self, train_samples: Tuple[Tensor, ...]) -> Tensor:
@@ -541,16 +562,6 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
             svd_dtype=config.query_gradient_svd_dtype,
         )
 
-    def _finalize_ihvp_norms(self, norms: Tensor, score_dtype: Any) -> Tensor:
-        """Clamp train-side IHVP norms for RelatIF stability and cast to *score_dtype*."""
-        backend = self._backend
-        norms = backend.cast(norms, score_dtype)
-        min_norm = backend.to_device(
-            backend.constant(1e-12, dtype=score_dtype),
-            reference=norms,
-        )
-        return backend.maximum(norms, min_norm)
-
     def _accumulate_module_ihvp_sq_norms(
             self,
             preconditioned_modules: Dict[int, Tensor],
@@ -571,29 +582,27 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
             score_dtype: Any,
             module_tensors: Optional[Dict[int, Tensor]] = None,
     ) -> Tensor:
-        """Compute train-side RelatIF norms reusing already-computed training gradients."""
+        """Compute exact train-side RelatIF norms reusing already-computed training gradients."""
         backend = self._backend
         if module_tensors is not None and hasattr(self.ihvp_calculator, "precondition_module_gradients"):
             precond_modules = cast(Any, self.ihvp_calculator).precondition_module_gradients(module_tensors)
             sq_norm_sum = self._accumulate_module_ihvp_sq_norms(precond_modules, None)
             if sq_norm_sum is None:
                 batch_size = backend.get_batch_size(train_grads)
-                zeros = backend.to_device(backend.zeros((batch_size,), dtype=score_dtype), reference=train_grads)
-                return self._finalize_ihvp_norms(zeros, score_dtype)
-            return self._finalize_ihvp_norms(backend.sqrt(sq_norm_sum), score_dtype)
+                return backend.to_device(backend.zeros((batch_size,), dtype=score_dtype), reference=train_grads)
+            return backend.cast(backend.sqrt(sq_norm_sum), score_dtype)
 
         if hasattr(self.ihvp_calculator, "precondition_gradient_per_module"):
             precond_modules = cast(Any, self.ihvp_calculator).precondition_gradient_per_module(train_grads)
             sq_norm_sum = self._accumulate_module_ihvp_sq_norms(precond_modules, None)
             if sq_norm_sum is None:
                 batch_size = backend.get_batch_size(train_grads)
-                zeros = backend.to_device(backend.zeros((batch_size,), dtype=score_dtype), reference=train_grads)
-                return self._finalize_ihvp_norms(zeros, score_dtype)
-            return self._finalize_ihvp_norms(backend.sqrt(sq_norm_sum), score_dtype)
+                return backend.to_device(backend.zeros((batch_size,), dtype=score_dtype), reference=train_grads)
+            return backend.cast(backend.sqrt(sq_norm_sum), score_dtype)
 
         train_ihvp = self.ihvp_calculator.precondition_gradient(train_grads)
         norms = backend.norm(train_ihvp, axis=0)
-        return self._finalize_ihvp_norms(norms, score_dtype)
+        return backend.cast(norms, score_dtype)
 
     def _compute_partition_module_tensors(
             self,
@@ -763,11 +772,10 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
                 score_dtype = backend.get_dtype(scores)
                 if sq_norm_sum is None:
                     n_train = backend.get_batch_size(train_partition[0])
-                    zeros = backend.to_device(backend.zeros((n_train,), dtype=score_dtype), reference=scores)
-                    norms = self._finalize_ihvp_norms(zeros, score_dtype)
+                    norms = backend.to_device(backend.zeros((n_train,), dtype=score_dtype), reference=scores)
                 else:
-                    norms = self._finalize_ihvp_norms(backend.sqrt(sq_norm_sum), score_dtype)
-                scores = scores / backend.expand_dims(norms, axis=0)
+                    norms = backend.cast(backend.sqrt(sq_norm_sum), score_dtype)
+                scores = self._apply_zero_safe_normalization(scores, norms)
             return scores
 
         # Single-pass training Jacobian shared across scoring and RelatIF normalization
@@ -804,7 +812,7 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
                 score_dtype=backend.get_dtype(scores),
                 module_tensors=module_tensors,
             )
-            scores = scores / backend.expand_dims(norms, axis=0)
+            scores = self._apply_zero_safe_normalization(scores, norms)
 
         return scores
 

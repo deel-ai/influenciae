@@ -551,3 +551,126 @@ def test_top_k_both_orders_and_streaming_memory_bound_pytorch():
     peak_large = _measure_stream_peak(50)
     # 10x more training batches must not cause anywhere near 10x peak memory growth
     assert peak_large < max(peak_small * 2.5, peak_small + 256 * 1024)
+
+
+# ---------------------------------------------------------------------------
+# Tier 1 regression tests: RelatIF normalization, disk retry, SVD dtype spy
+# ---------------------------------------------------------------------------
+
+def test_relatif_normalization_tiny_and_zero_gradients_pytorch(monkeypatch):
+    """Train-side, dense query-side, and module-partitioned query-side must agree on tiny and zero grads."""
+    set_seed(0)
+    model = nn.Sequential(nn.Linear(4, 3, bias=False), nn.Linear(3, 2, bias=False))
+    loss_fn = nn.MSELoss(reduction="none")
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    fit_gen = torch.Generator().manual_seed(4)
+    fit_loader = DataLoader(
+        TensorDataset(torch.randn(24, 4, generator=fit_gen), torch.randn(24, 2, generator=fit_gen)),
+        batch_size=6,
+        shuffle=False,
+    )
+    ihvp = EkfacIHVP(inf_model, fit_loader, damping=1e-3)
+    calc = FirstOrderInfluenceCalculator(inf_model, fit_loader, ihvp, normalize=True)
+
+    gen = torch.Generator().manual_seed(123)
+    x_normal_0 = torch.randn(1, 4, generator=gen)
+    y_normal_0 = torch.randn(1, 2, generator=gen)
+    x_tiny = torch.tensor([[1.0, -0.5, 0.25, -0.75]], dtype=torch.float32) * 1e-15
+    y_tiny = torch.tensor([[1.0, -1.0]], dtype=torch.float32)
+    x_zero = torch.zeros(1, 4, dtype=torch.float32)
+    y_zero = torch.zeros(1, 2, dtype=torch.float32)
+    x_normal_1 = torch.randn(1, 4, generator=gen)
+    y_normal_1 = torch.randn(1, 2, generator=gen)
+
+    x_special = torch.cat([x_normal_0, x_tiny, x_zero, x_normal_1], dim=0)
+    y_special = torch.cat([y_normal_0, y_tiny, y_zero, y_normal_1], dim=0)
+    special_train_loader = DataLoader(TensorDataset(x_special, y_special), batch_size=4, shuffle=False)
+
+    x_test = torch.randn(4, 4, generator=gen)
+    y_test = torch.randn(4, 2, generator=gen)
+    test_loader = DataLoader(TensorDataset(x_test, y_test), batch_size=2, shuffle=False)
+
+    # Confirm sample 1 truly has 0 < ||H^{-1} g|| < 1e-12 and sample 2 has exact 0 norm.
+    raw_ihvp = calc.ihvp_calculator._compute_ihvp_single_batch((x_special, y_special))
+    raw_norms = torch.linalg.norm(raw_ihvp, dim=0).detach().numpy()
+    assert 0.0 < raw_norms[1] < 1e-12
+    assert raw_norms[2] == 0.0
+
+    standard = _collect_standard_scores(calc, test_loader, special_train_loader)
+
+    # Dense query-side: check agreement and no repeated differentiation
+    jac_calls = 0
+    orig_jac = calc.model.batch_jacobian_tensor
+
+    def spy_jac(*args, **kwargs):
+        nonlocal jac_calls
+        jac_calls += 1
+        return orig_jac(*args, **kwargs)
+
+    monkeypatch.setattr(calc.model, "batch_jacobian_tensor", spy_jac)
+    cfg_dense = QueryBatchingConfig(query_gradient_accumulation_steps=2)
+    dense_query = _collect_query_batched_scores(calc, test_loader, special_train_loader, cfg_dense)
+    assert jac_calls == 2 + 1  # 2 query batches + 1 train batch (reused for norm)
+    monkeypatch.setattr(calc.model, "batch_jacobian_tensor", orig_jac)
+
+    # Module-partitioned query-side: check agreement and no repeated differentiation
+    subset_calls = []
+    orig_compute_jac = calc._backend.compute_jacobian
+
+    def spy_compute_jac(model, weights, *args, **kwargs):
+        subset_calls.append(len(weights))
+        return orig_compute_jac(model, weights, *args, **kwargs)
+
+    monkeypatch.setattr(calc._backend, "compute_jacobian", spy_compute_jac)
+    cfg_part = QueryBatchingConfig(
+        query_gradient_low_rank=10,
+        query_gradient_accumulation_steps=2,
+        score_module_partitions=2,
+    )
+    partitioned_query = _collect_query_batched_scores(calc, test_loader, special_train_loader, cfg_part)
+    total_watched = len(calc.model.weights)
+    assert len([c for c in subset_calls if c < total_watched]) == 1 * 2  # 1 train batch * 2 partitions
+
+    for mat in (standard, dense_query, partitioned_query):
+        assert np.all(np.isfinite(mat))
+        np.testing.assert_array_equal(mat[:, 2], 0.0)
+        assert np.max(np.abs(mat[:, 1])) > 1e-2
+
+    np.testing.assert_allclose(dense_query, standard, atol=_ATOL, rtol=1e-4)
+    np.testing.assert_allclose(partitioned_query, standard, atol=_ATOL, rtol=1e-4)
+
+    # Also verify the non-per-module precondition_gradient norm branch via ExactIHVP
+    calc_exact, _, _ = _make_calc(normalize=True)
+    x_sp_ex = torch.cat([
+        torch.randn(1, 4, generator=gen),
+        torch.tensor([[1.0, -0.5, 0.25, -0.75]], dtype=torch.float32) * 1e-15,
+        torch.zeros(1, 4, dtype=torch.float32),
+    ], dim=0)
+    y_sp_ex = torch.cat([
+        torch.randn(1, 2, generator=gen),
+        torch.tensor([[1.0, -1.0]], dtype=torch.float32),
+        torch.zeros(1, 2, dtype=torch.float32),
+    ], dim=0)
+    sp_ex_loader = DataLoader(TensorDataset(x_sp_ex, y_sp_ex), batch_size=3, shuffle=False)
+    test_ex_loader = DataLoader(
+        TensorDataset(torch.randn(4, 4, generator=gen), torch.randn(4, 2, generator=gen)),
+        batch_size=2,
+        shuffle=False,
+    )
+
+    raw_ex_norms = torch.linalg.norm(
+        calc_exact.ihvp_calculator._compute_ihvp_single_batch((x_sp_ex, y_sp_ex)),
+        dim=0,
+    ).detach().numpy()
+    assert 0.0 < raw_ex_norms[1] < 1e-12
+    assert raw_ex_norms[2] == 0.0
+
+    std_ex = _collect_standard_scores(calc_exact, test_ex_loader, sp_ex_loader)
+    qry_ex = _collect_query_batched_scores(calc_exact, test_ex_loader, sp_ex_loader)
+    assert np.all(np.isfinite(std_ex))
+    assert np.all(np.isfinite(qry_ex))
+    np.testing.assert_array_equal(std_ex[:, 2], 0.0)
+    np.testing.assert_array_equal(qry_ex[:, 2], 0.0)
+    assert np.max(np.abs(std_ex[:, 1])) > 1e-2
+    np.testing.assert_allclose(qry_ex, std_ex, atol=_ATOL, rtol=1e-4)

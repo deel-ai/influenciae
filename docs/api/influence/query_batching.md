@@ -174,8 +174,9 @@ MLP with 1,584 params):
 ## Normalization
 
 When `normalize=True`, query mode preserves RelatIF semantics by normalizing scores with the
-train-side IHVP norm $\|H^{-1} g_{\text{train}}\|_2$. Each training batch's gradient is computed
-once and shared between scoring and RelatIF norm accumulation.
+exact train-side IHVP norm $\|H^{-1} g_{\text{train}}\|_2$ whenever nonzero (returning `0` when
+the norm is zero). Each training batch's gradient is computed once and shared between scoring and
+RelatIF norm accumulation.
 
 ## References
 
