@@ -7,16 +7,27 @@ Module implementing the different approaches for computing and approximating the
 inverse-hessian-vector product: an essential block in the computation of influence
 functions.
 """
+# pylint: disable=too-many-lines
 from abc import ABC, abstractmethod
 from enum import Enum
 from argparse import ArgumentError
 from math import isfinite
+from pathlib import Path
 from typing import Callable, List, Literal, Optional, Tuple, Union
 
 from .backend import BaseBackend
+from ._kfac_checkpoint import check_checkpoint_directory, checkpoint_available, check_writable_checkpoint
 from ._kfac_layout import LayerParameterMap
-from .kfac_factors import _KroneckerBlockOperator, _safe_inverse_eigenvalues, _without_autocast
-from .kfac_factors import fit_kfac_factors, fit_ekfac_factors
+from .kfac_factors import (
+    FittedKroneckerFactors,
+    _KroneckerBlockOperator,
+    _safe_inverse_eigenvalues,
+    _without_autocast,
+    fit_ekfac_factors,
+    fit_kfac_factors,
+    load_kfac_factors,
+    save_kfac_factors,
+)
 from .model_wrappers import BaseInfluenceModel, InfluenceModel
 
 from ..types import DatasetLike, Model, Tensor, WeightVariable
@@ -850,6 +861,27 @@ def _kronecker_batch(
         return model.backend.transpose(operator.apply_flat(rows))
 
 
+def _fit_or_load_kronecker(
+    model: BaseInfluenceModel,
+    layer_map: LayerParameterMap,
+    method: Literal["kfac", "ekfac"],
+    fisher_type: Literal["empirical", "true"],
+    n_samples: Optional[int],
+    path: Optional[Union[str, Path]],
+    overwrite: bool,
+    fit: Callable[[], FittedKroneckerFactors],
+) -> FittedKroneckerFactors:
+    if path is not None:
+        if not overwrite and checkpoint_available(path):
+            check_checkpoint_directory(path)
+            return load_kfac_factors(path, model, layer_map, method, fisher_type, n_samples)
+        check_writable_checkpoint(path, overwrite)
+    factors = fit()
+    if path is not None:
+        save_kfac_factors(path, model, factors, overwrite)
+    return factors
+
+
 class KfacIHVP(InverseHessianVectorProduct):
     """K-FAC inverse on the model's watched affine parameters.
 
@@ -860,13 +892,15 @@ class KfacIHVP(InverseHessianVectorProduct):
     def __init__(
         self,
         model: BaseInfluenceModel,
-        train_dataset: DatasetLike,
+        train_dataset: Optional[DatasetLike] = None,
         damping: float = 1e-4,
         target_layers: Optional[List[int]] = None,
         fisher_type: Literal["empirical", "true"] = "empirical",
         module_partition_size: Optional[int] = None,
         offload_activations_to_cpu: bool = False,
         layer_collection: str = "top_level",
+        factors_path: Optional[str] = None,
+        overwrite_factors: bool = False,
         singular_block_policy: str = "zero",
     ):
         _validate_kronecker_damping(damping, singular_block_policy)
@@ -876,8 +910,11 @@ class KfacIHVP(InverseHessianVectorProduct):
         self.damping = damping
         self.fisher_type = fisher_type
         self.layer_map = LayerParameterMap(model, target_layers, layer_collection)
-        self.factors = fit_kfac_factors(
-            model, train_dataset, self.layer_map, module_partition_size, offload_activations_to_cpu, fisher_type,
+        self.factors = _fit_or_load_kronecker(
+            model, self.layer_map, "kfac", fisher_type, None, factors_path, overwrite_factors,
+            lambda: fit_kfac_factors(
+                model, train_dataset, self.layer_map, module_partition_size, offload_activations_to_cpu, fisher_type,
+            ),
         )
         self.cardinality = self.factors.n_batches
         with _without_autocast(model):
@@ -907,7 +944,7 @@ class EkfacIHVP(InverseHessianVectorProduct):
     def __init__(
         self,
         model: BaseInfluenceModel,
-        train_dataset: DatasetLike,
+        train_dataset: Optional[DatasetLike] = None,
         damping: Optional[float] = None,
         target_layers: Optional[List[int]] = None,
         n_ekfac_samples: Optional[int] = None,
@@ -915,6 +952,8 @@ class EkfacIHVP(InverseHessianVectorProduct):
         module_partition_size: Optional[int] = None,
         offload_activations_to_cpu: bool = False,
         layer_collection: str = "top_level",
+        factors_path: Optional[str] = None,
+        overwrite_factors: bool = False,
         damping_mode: str = "scalar",
         singular_block_policy: str = "zero",
     ):
@@ -928,9 +967,13 @@ class EkfacIHVP(InverseHessianVectorProduct):
         self.damping_mode = damping_mode
         self.fisher_type = fisher_type
         self.layer_map = LayerParameterMap(model, target_layers, layer_collection)
-        self.factors = fit_ekfac_factors(
-            model, train_dataset, self.layer_map, n_ekfac_samples, module_partition_size, offload_activations_to_cpu,
-            fisher_type,
+        self.factors = _fit_or_load_kronecker(
+            model, self.layer_map, "ekfac", fisher_type, n_ekfac_samples, factors_path, overwrite_factors,
+            lambda: fit_ekfac_factors(
+                model, train_dataset, self.layer_map, n_ekfac_samples, module_partition_size,
+                offload_activations_to_cpu,
+                fisher_type,
+            ),
         )
         self.cardinality = self.factors.n_batches
         inverse = {}

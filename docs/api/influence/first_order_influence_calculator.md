@@ -78,6 +78,20 @@ weights for activation statistics only when their axes match the invocation.
 Seed with `torch.manual_seed` or `tf.random.set_seed` for reproducible sampling
 under a fixed dataset and layer partition order.
 
+## Factor checkpoints
+
+Set `factors_path` to write the fitted factors to a v4 checkpoint directory.
+When the directory already contains a compatible checkpoint, the IHVP can
+load it without accessing `train_dataset`; the dataset may be `None`. Damping
+and singular handling are applied after loading, so one checkpoint supports
+multiple damping settings.
+
+Compatibility checks cover watched layout, Fisher options, and each required
+tensor. They do not compare model parameter values, custom loss code, or data
+identity. Use `overwrite_factors=True` to recompute a recognized checkpoint.
+Replacement is validated before publishing and restores the previous checkpoint
+if publication fails. Unrelated files are never replaced.
+
 ## Notebooks
 
 - [**Getting started**](https://drive.google.com/file/d/145Gi4gCYTKlRVJjsty5cPkdMGNJoNDws/view?usp=share_link)

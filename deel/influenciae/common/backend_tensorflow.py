@@ -806,6 +806,7 @@ class TensorFlowBackend(BaseBackend):  # pylint: disable=too-many-public-methods
                     tape_inner.watch(watched_weights)
                     predictions = model(batch[0])
                     loss = loss_function(batch[1], predictions)
+                    loss = self.ensure_per_sample_loss(loss)
                 grads = tape_inner.jacobian(loss, watched_weights)
                 self._raise_if_disconnected('compute_hessian (inner jacobian)', grads, watched_weights)
                 grads = [tf.reshape(g, (batch_size, -1)) for g in grads]

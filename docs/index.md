@@ -205,3 +205,5 @@ If you use Influenciae as part of your workflow in a scientific publication, ple
 ## 📝 License
 
 The package is released under <a href="https://choosealicense.com/licenses/mit"> MIT license</a>.
+For first-order influence on larger models, see the
+[K-FAC and EK-FAC curvature options](api/influence/first_order_influence_calculator.md#k-fac).

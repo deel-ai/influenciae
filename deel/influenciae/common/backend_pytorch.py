@@ -187,7 +187,9 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         if weights.ndim > loss.ndim or any(
             weight_dim not in (1, loss_dim) for weight_dim, loss_dim in zip(weights.shape, loss.shape)
         ):
-            raise ValueError(f"sample_weight shape {tuple(weights.shape)} cannot weight loss shape {tuple(loss.shape)}.")
+            raise ValueError(
+                f"sample_weight shape {tuple(weights.shape)} cannot weight loss shape {tuple(loss.shape)}."
+            )
         return weights.reshape((*weights.shape, *((1,) * (loss.ndim - weights.ndim))))
 
     @staticmethod
