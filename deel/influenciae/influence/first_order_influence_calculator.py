@@ -14,15 +14,30 @@ which does not take into account the pairwise interactions of data-points inside
 For a more precise (but much more computationally expensive) alternative, please refer
 to the SecondOrderInfluenceCalculator module.
 """
-from typing import Optional, Tuple, Union
+from contextlib import AbstractContextManager, nullcontext
+from itertools import chain, count, islice
+from typing import Any, Callable, Iterable, Iterator, List, Optional, Tuple, Union
 
 from .base_group_influence import BaseGroupInfluenceCalculator
 
-from ..common import InfluenceModel
+from .._optional_imports import import_optional_module
+from ..common import CACHE, Framework, InfluenceModel, PreconditioningMode, QueryBatchingConfig
 from ..common import BaseInfluenceCalculator
 from ..common import InverseHessianVectorProduct, InverseHessianVectorProductFactory, IHVPCalculator
+from ..types import DType, DatasetLike, Tensor
+from ..utils.nearest_neighbors import BaseNearestNeighbors
+from ..utils.partitioning import as_batch_tuple, is_one_shot, slice_batch
+from ..utils.sorted_dict import BatchSort, ORDER
 
-from ..types import DatasetLike, Tensor
+
+class _ScoreDataset:
+    """A lazy dataset-like view backed by a score iterator factory."""
+
+    def __init__(self, factory: Callable[[], Iterator[Any]]):
+        self._factory = factory
+
+    def __iter__(self) -> Iterator[Any]:
+        return self._factory()
 
 
 class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceCalculator):
@@ -103,8 +118,14 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
             The normalized vector if the normalize property is True, otherwise the input vector
         """
         if self.normalize:
-            v = self._backend.normalize(v, axis=0, keepdims=True)
+            v = self._normalize_columns(v, self._backend.norm(v, axis=0))
         return v
+
+    def _normalize_columns(self, values: Tensor, norms: Tensor) -> Tensor:
+        backend = self._backend
+        mask = backend.cast(norms > 0, values.dtype)
+        divisor = backend.cast(norms, values.dtype) * mask + (1 - mask)
+        return (values / divisor) * mask
 
     def _compute_influence_vector(self, train_samples: Tuple[Tensor, ...]) -> Tensor:
         """
@@ -219,6 +240,282 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         influence_values = self._backend.reduce_sum(
             self._backend.multiply(evaluate_vect, batched_inf_vect), axis=1, keepdims=True)
         return influence_values
+
+    def _query_config(self, config: Optional[QueryBatchingConfig]) -> QueryBatchingConfig:
+        if not self.ihvp_calculator.supports_query_preconditioning:
+            raise ValueError("Query-side preconditioning requires a fixed IHVP that supports it.")
+        if config is not None and not isinstance(config, QueryBatchingConfig):
+            raise TypeError("query_batching_config must be a QueryBatchingConfig.")
+        return QueryBatchingConfig() if config is None else config
+
+    @staticmethod
+    def _query_mode(
+        mode: Union[str, PreconditioningMode],
+        config: Optional[QueryBatchingConfig],
+        cache: Optional[CACHE],
+        load: Optional[str],
+        save: Optional[str],
+        nearest_neighbors: Optional[BaseNearestNeighbors] = None,
+    ) -> bool:
+        try:
+            mode = PreconditioningMode(mode)
+        except ValueError as exc:
+            raise ValueError(f"Unknown preconditioning_mode {mode!r}; use 'train' or 'query'.") from exc
+        if mode is PreconditioningMode.TRAIN:
+            if config is not None:
+                raise ValueError("query_batching_config requires preconditioning_mode='query'.")
+            return False
+        if cache is not None or load is not None or save is not None:
+            raise ValueError("Query-side scoring cannot use influence_vector_in_cache or train-vector paths.")
+        if nearest_neighbors is not None:
+            raise ValueError("Query-side scoring cannot use a custom nearest_neighbors search.")
+        return True
+
+    def _device_context(self, device: Optional[str]) -> AbstractContextManager[Any]:
+        if device is not None and self._backend.framework == Framework.TENSORFLOW:
+            tf = import_optional_module("tensorflow", extra="tensorflow")
+            return tf.device(device)
+        return nullcontext()
+
+    def _query_batch(self, value: Any, device: Optional[str]) -> Any:
+        if device is not None and self._backend.framework == Framework.PYTORCH:
+            if isinstance(value, dict):
+                return {key: self._query_batch(item, device) for key, item in value.items()}
+            if isinstance(value, (tuple, list)):
+                return type(value)(self._query_batch(item, device) for item in value)
+            if hasattr(value, "to"):
+                return value.to(device)
+        return value
+
+    def _infer_batch_size(self, inputs: Any, targets: Any) -> int:
+        def _first_size(value: Any) -> Optional[int]:
+            if isinstance(value, (dict, tuple, list)):
+                items = value.values() if isinstance(value, dict) else value
+                for item in items:
+                    size = _first_size(item)
+                    if size is not None:
+                        return size
+                return None
+            shape: Any = getattr(value, "shape", None)
+            if shape is not None and len(shape):
+                return int(self._backend.get_batch_size(value))
+            return None
+
+        size = _first_size(targets)
+        if size is None:
+            size = _first_size(inputs)
+        if size is None:
+            raise ValueError("Could not infer batch size from batch targets or inputs.")
+        return size
+
+    def _iter_score_chunks(
+        self,
+        train_set: DatasetLike,
+        preconditioned: Tensor,
+        config: QueryBatchingConfig,
+        device: Optional[str],
+    ) -> Iterator[Tuple[Tuple[Any, ...], Tensor]]:
+        backend = self._backend
+        for batch in train_set:
+            batch = as_batch_tuple(self._query_batch(batch, device))
+            chunks: Iterable[Tuple[Any, ...]]
+            if config.score_data_partitions == 1:
+                chunks = (batch,)
+            else:
+                inputs, targets, _ = self.model.process_batch_for_loss_fn(batch)
+                size = self._infer_batch_size(inputs, targets)
+                width = max(1, (size + config.score_data_partitions - 1) // config.score_data_partitions)
+                chunks = (slice_batch(batch, start, min(start + width, size), size) for start in range(0, size, width))
+            for chunk in chunks:
+                with self._device_context(device):
+                    grads = self.model.batch_jacobian_tensor(chunk)
+                    score_grads = backend.cast(grads, preconditioned.dtype)
+                    scores = backend.matmul(preconditioned, backend.transpose(score_grads))
+                    if self.normalize:
+                        solved = self.ihvp_calculator.precondition_gradient(grads)
+                        scores = self._normalize_columns(scores, backend.norm(solved, axis=1))
+                        del solved
+                    del grads, score_grads
+                yield chunk, scores
+
+    def _query_groups(
+        self,
+        dataset_to_evaluate: DatasetLike,
+        train_set: DatasetLike,
+        config: QueryBatchingConfig,
+        device: Optional[str],
+    ) -> Iterator[Tuple[Tuple[Tuple[Any, ...], ...], List[int], _ScoreDataset]]:
+        backend = self._backend
+        query_iterator = iter(dataset_to_evaluate)
+        for group_number in count():
+            queries = tuple(
+                as_batch_tuple(self._query_batch(batch, device))
+                for batch in islice(query_iterator, config.query_gradient_accumulation_steps)
+            )
+            if not queries:
+                break
+            if group_number and is_one_shot(train_set):
+                raise TypeError("Multiple query groups require a re-iterable train_set.")
+
+            rows: List[Tensor] = []
+            counts: List[int] = []
+            with self._device_context(device):
+                for batch in queries:
+                    gradient = self.model.batch_jacobian_tensor(batch)
+                    counts.append(int(backend.get_batch_size(gradient)))
+                    rows.append(self.ihvp_calculator.precondition_query_gradient(gradient))
+                preconditioned = rows[0] if len(rows) == 1 else backend.concat(rows, axis=0)
+                del rows, gradient
+
+            def score_group(
+                preconditioned_group: Tensor = preconditioned,
+            ) -> Iterator[Tuple[Tuple[Any, ...], Tensor]]:
+                return self._iter_score_chunks(train_set, preconditioned_group, config, device)
+
+            yield queries, counts, _ScoreDataset(score_group)
+
+    def stream_influence_values_query_batched(
+        self, dataset_to_evaluate: DatasetLike, train_set: DatasetLike,
+        config: Optional[QueryBatchingConfig] = None, device: Optional[str] = None,
+    ) -> Iterator[Tuple[Any, Iterator[Tuple[Any, Tensor]]]]:
+        """Yield ``(query_batches, score_stream)`` groups; consume each stream in order."""
+        config = self._query_config(config)
+        return (
+            (queries, iter(scores))
+            for queries, _, scores in self._query_groups(dataset_to_evaluate, train_set, config, device)
+        )
+
+    def estimate_influence_values_query_batched(
+        self, dataset_to_evaluate: DatasetLike, train_set: DatasetLike,
+        config: Optional[QueryBatchingConfig] = None, device: Optional[str] = None,
+    ) -> DatasetLike:
+        """Return the nested ``(query_batch, scores_dataset)`` view for single-batch groups."""
+        config = self._query_config(config)
+        if config.query_gradient_accumulation_steps != 1:
+            raise ValueError(
+                "The nested API supports one batch per query group; use "
+                "stream_influence_values_query_batched or top_k for larger groups."
+            )
+        return _ScoreDataset(lambda: (
+            (queries[0], scores)
+            for queries, _, scores in self._query_groups(dataset_to_evaluate, train_set, config, device)
+        ))
+
+    def _save_query_output(self, dataset: DatasetLike, path: str, score_matrix: bool = False) -> None:
+        if self._backend.framework == Framework.TENSORFLOW:
+            tf = import_optional_module("tensorflow", extra="tensorflow")
+            iterator = iter(dataset)
+            first = next(iterator, None)
+            if first is None:
+                raise ValueError("Cannot infer the TensorFlow signature of an empty query result.")
+            signature = tf.nest.map_structure(
+                lambda x: tf.TensorSpec((None, *x.shape[1:]) if x.shape.rank else (), x.dtype), first,
+            )
+            if score_matrix:
+                signature = signature[0], tf.TensorSpec((None, None), signature[1].dtype)
+            dataset = tf.data.Dataset.from_generator(lambda: chain((first,), iterator), output_signature=signature)
+        self._save_dataset(dataset, path)
+
+    def estimate_influence_values_in_batches(
+        self, dataset_to_evaluate: DatasetLike, train_set: DatasetLike,
+        influence_vector_in_cache: Optional[CACHE] = None, load_influence_vector_path: Optional[str] = None,
+        save_influence_vector_path: Optional[str] = None, save_influence_value_path: Optional[str] = None,
+        device: Optional[str] = None, *,
+        preconditioning_mode: Union[str, PreconditioningMode] = PreconditioningMode.TRAIN,
+        query_batching_config: Optional[QueryBatchingConfig] = None,
+    ) -> DatasetLike:
+        """Estimate scores in nested batches, optionally preconditioning the queries."""
+        if not self._query_mode(
+            preconditioning_mode, query_batching_config, influence_vector_in_cache,
+            load_influence_vector_path, save_influence_vector_path,
+        ):
+            return super().estimate_influence_values_in_batches(
+                dataset_to_evaluate, train_set, influence_vector_in_cache or CACHE.MEMORY,
+                load_influence_vector_path, save_influence_vector_path, save_influence_value_path, device,
+            )
+        scores = self.estimate_influence_values_query_batched(
+            dataset_to_evaluate, train_set, query_batching_config, device,
+        )
+        if save_influence_value_path is not None:
+            saved_batches: List[Tuple[Any, str]] = []
+            for idx, (query_batch, batch_scores) in enumerate(scores):
+                batch_path = f"{save_influence_value_path}/batch_{idx:06d}"
+                self._save_query_output(batch_scores, batch_path, score_matrix=True)
+                saved_batches.append((query_batch, batch_path))
+            return _ScoreDataset(lambda: (
+                (query_batch, self._load_dataset(batch_path))
+                for query_batch, batch_path in saved_batches
+            ))
+        return scores
+
+    def _iter_query_top_k(
+        self,
+        dataset_to_evaluate: DatasetLike,
+        train_set: DatasetLike,
+        k: int,
+        order: ORDER,
+        d_type: Optional[DType],
+        config: QueryBatchingConfig,
+        device: Optional[str],
+    ) -> Iterator[Tuple[Tuple[Any, ...], Tensor, Tensor]]:
+        backend = self._backend
+        for queries, counts, stream in self._query_groups(dataset_to_evaluate, train_set, config, device):
+            n_queries = sum(counts)
+            sorter = None
+            for train_chunk, scores in stream:
+                with self._device_context(device):
+                    inputs = train_chunk[0]
+                    if sorter is None:
+                        sorter = BatchSort(
+                            tuple(inputs.shape[1:]), (n_queries, k), dtype=d_type or scores.dtype,
+                            order=order, backend=backend,
+                        )
+                    inputs = backend.to_device(inputs, scores)
+                    keys = backend.repeat(backend.expand_dims(inputs, axis=0), n_queries, axis=0)
+                    sorter.add_all(keys, scores)
+                    del keys
+            if sorter is None:
+                raise ValueError("Query-side top_k requires a non-empty train_set.")
+            samples, scores = sorter.get()
+            start = 0
+            for query, n_rows in zip(queries, counts):
+                yield query, scores[start:start + n_rows], samples[start:start + n_rows]
+                start += n_rows
+
+    def top_k(
+        self, dataset_to_evaluate: DatasetLike, train_set: DatasetLike, k: int = 5,
+        nearest_neighbors: Optional[BaseNearestNeighbors] = None, influence_vector_in_cache: Optional[CACHE] = None,
+        load_influence_vector_ds_path: Optional[str] = None, save_influence_vector_ds_path: Optional[str] = None,
+        save_top_k_ds_path: Optional[str] = None, order: ORDER = ORDER.DESCENDING,
+        d_type: Optional[DType] = None, device: Optional[str] = None, *,
+        preconditioning_mode: Union[str, PreconditioningMode] = PreconditioningMode.TRAIN,
+        query_batching_config: Optional[QueryBatchingConfig] = None,
+    ) -> DatasetLike:
+        """Return the most or least influential training examples for each query."""
+        if not self._query_mode(
+            preconditioning_mode, query_batching_config, influence_vector_in_cache,
+            load_influence_vector_ds_path, save_influence_vector_ds_path, nearest_neighbors,
+        ):
+            return super().top_k(
+                dataset_to_evaluate, train_set, k, nearest_neighbors, influence_vector_in_cache or CACHE.MEMORY,
+                load_influence_vector_ds_path, save_influence_vector_ds_path, save_top_k_ds_path, order, d_type, device,
+            )
+        if not isinstance(k, int) or isinstance(k, bool) or k <= 0:
+            raise ValueError("k must be a positive integer.")
+        if order not in (ORDER.ASCENDING, ORDER.DESCENDING):
+            raise ValueError("order must be ORDER.ASCENDING or ORDER.DESCENDING.")
+        config = self._query_config(query_batching_config)
+        ranks = _ScoreDataset(lambda: self._iter_query_top_k(
+            dataset_to_evaluate, train_set, k, order, d_type, config, device,
+        ))
+        if save_top_k_ds_path is not None:
+            self._save_query_output(ranks, save_top_k_ds_path)
+            return self._load_dataset(save_top_k_ds_path)
+        return ranks
+
+    def bottom_k(self, dataset_to_evaluate: DatasetLike, train_set: DatasetLike, k: int = 5, **kwargs) -> DatasetLike:
+        """Return the least influential training examples for each query."""
+        return self.top_k(dataset_to_evaluate, train_set, k, order=ORDER.ASCENDING, **kwargs)
 
     def compute_influence_vector_group(
             self,

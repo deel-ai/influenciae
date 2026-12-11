@@ -25,6 +25,7 @@ from .model_wrappers import (
     default_process_batch,
 )
 from .base_influence import SelfInfluenceCalculator, BaseInfluenceCalculator, CACHE
+from .query_batching import PreconditioningMode, QueryBatchingConfig
 from .inverse_hessian_vector_product import InverseHessianVectorProduct, ExactIHVP, ConjugateGradientDescentIHVP, \
      IHVPCalculator, KfacIHVP, EkfacIHVP, LissaIHVP, ForwardOverBackwardHVP
 from .ihvp_factory import (
