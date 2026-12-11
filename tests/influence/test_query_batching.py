@@ -715,3 +715,64 @@ def test_relatif_normalization_tiny_and_zero_gradients_tf(monkeypatch):
     np.testing.assert_array_equal(qry_ex[:, 2], 0.0)
     assert np.max(np.abs(std_ex[:, 1])) > 1e-2
     np.testing.assert_allclose(qry_ex, std_ex, atol=_ATOL, rtol=1e-4)
+
+
+def test_grouped_score_backing_disk_retry_after_failure_tf(tmp_path):
+    """Disk-backed _GroupedScoreBacking must clean up failed temp files and replay cleanly on retry."""
+    calc, full_train_ds, test_ds = _make_factorized_calc(EkfacIHVP, normalize=False)
+    train_batches = list(full_train_ds.take(2))
+    assert len(train_batches) == 2
+
+    clean_train_ds = full_train_ds.take(2)
+    standard = _collect_standard_scores(calc, test_ds, clean_train_ds)
+
+    class _FlakyTrainDataset:
+        def __init__(self, batches, element_spec):
+            self._batches = batches
+            self.element_spec = element_spec
+            self.attempts = 0
+
+        def __iter__(self):
+            self.attempts += 1
+            yield self._batches[0]
+            if self.attempts == 1:
+                raise RuntimeError("simulated mid-scan failure")
+            yield self._batches[1]
+
+    flaky_train_ds = _FlakyTrainDataset(train_batches, full_train_ds.element_spec)
+    cfg = QueryBatchingConfig(
+        query_gradient_accumulation_steps=2,
+        nested_score_storage="disk",
+        score_storage_dir=str(tmp_path),
+    )
+
+    views = list(calc.estimate_influence_values_query_batched(test_ds, flaky_train_ds, cfg))
+    assert len(views) == 2
+    assert flaky_train_ds.attempts == 0
+
+    # First attempt fails after writing batch 0 -> temp artifacts must be removed
+    with pytest.raises((RuntimeError, tf.errors.UnknownError), match="simulated mid-scan failure"):
+        list(views[0][1])
+    assert flaky_train_ds.attempts == 1
+    assert list(tmp_path.iterdir()) == []
+
+    # Second attempt succeeds and populates disk backing; second view replays without rescanning
+    view0_entries = list(views[0][1])
+    view1_entries = list(views[1][1])
+    assert flaky_train_ds.attempts == 2
+    assert len(view0_entries) == 2
+    assert len(view1_entries) == 2
+
+    for batch_idx, (expected_x, expected_y) in enumerate(train_batches):
+        for view_entries in (view0_entries, view1_entries):
+            got_batch, _ = view_entries[batch_idx]
+            np.testing.assert_allclose(got_batch[0].numpy(), expected_x.numpy(), atol=1e-6)
+            np.testing.assert_allclose(got_batch[1].numpy(), expected_y.numpy(), atol=1e-6)
+
+    view0_scores = np.concatenate([s.numpy() for _, s in view0_entries], axis=1)
+    view1_scores = np.concatenate([s.numpy() for _, s in view1_entries], axis=1)
+    np.testing.assert_allclose(np.concatenate([view0_scores, view1_scores], axis=0), standard, atol=_ATOL)
+
+    temp_dirs = list(tmp_path.iterdir())
+    assert len(temp_dirs) == 1
+    assert len(list(temp_dirs[0].glob("*.npz"))) == 2

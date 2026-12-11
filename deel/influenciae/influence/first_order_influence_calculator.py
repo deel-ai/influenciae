@@ -84,34 +84,49 @@ class _GroupedScoreBacking:
         if self._populated:
             return
         if self._storage_mode == "memory":
-            self._memory_entries = list(self._producer())
+            memory_entries = list(self._producer())
+            self._memory_entries = memory_entries
             self._populated = True
             return
 
         disk_dir = make_partition_dir("query_scores", base_dir=self._storage_dir)
+        local_files: List[str] = []
+        local_train_dtypes: List[Any] = []
+        local_train_refs: List[Any] = []
+        local_score_dtype: Any = None
+        local_score_ref: Any = None
+
+        try:
+            for batch_idx, (train_batch, scores) in enumerate(self._producer()):
+                if batch_idx == 0:
+                    local_train_dtypes = [self._backend.get_dtype(t) for t in train_batch]
+                    local_train_refs = [
+                        t.device if hasattr(t, "device") else None for t in train_batch
+                    ]
+                    local_score_dtype = self._backend.get_dtype(scores)
+                    local_score_ref = scores.device if hasattr(scores, "device") else None
+
+                payload: Dict[str, np.ndarray] = {
+                    "n_train_tensors": np.asarray([len(train_batch)], dtype=np.int64),
+                    "scores": np.asarray(self._backend.to_numpy(scores)),
+                }
+                for t_idx, tensor in enumerate(train_batch):
+                    payload[f"train_{t_idx}"] = np.asarray(self._backend.to_numpy(tensor))
+
+                file_path = os.path.join(disk_dir, f"batch_{batch_idx:06d}.npz")
+                np.savez(file_path, **cast(Dict[str, Any], payload))
+                local_files.append(file_path)
+        except Exception:
+            cleanup_partition_dir(disk_dir, False)
+            raise
+
         self._disk_dir = disk_dir
+        self._disk_files = local_files
+        self._train_dtypes = local_train_dtypes
+        self._train_refs = local_train_refs
+        self._score_dtype = local_score_dtype
+        self._score_ref = local_score_ref
         self._finalizer = weakref.finalize(self, cleanup_partition_dir, disk_dir, False)
-
-        for batch_idx, (train_batch, scores) in enumerate(self._producer()):
-            if batch_idx == 0:
-                self._train_dtypes = [self._backend.get_dtype(t) for t in train_batch]
-                self._train_refs = [
-                    t.device if hasattr(t, "device") else None for t in train_batch
-                ]
-                self._score_dtype = self._backend.get_dtype(scores)
-                self._score_ref = scores.device if hasattr(scores, "device") else None
-
-            payload: Dict[str, np.ndarray] = {
-                "n_train_tensors": np.asarray([len(train_batch)], dtype=np.int64),
-                "scores": np.asarray(self._backend.to_numpy(scores)),
-            }
-            for t_idx, tensor in enumerate(train_batch):
-                payload[f"train_{t_idx}"] = np.asarray(self._backend.to_numpy(tensor))
-
-            file_path = os.path.join(disk_dir, f"batch_{batch_idx:06d}.npz")
-            np.savez(file_path, **cast(Dict[str, Any], payload))
-            self._disk_files.append(file_path)
-
         self._populated = True
 
     def _restore_tensor(self, array: np.ndarray, dtype: Any, device: Any) -> Any:
