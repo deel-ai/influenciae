@@ -6,11 +6,15 @@
 import pytest
 import numpy as np
 import torch
+from torch.utils.data import DataLoader, TensorDataset
 
-from deel.influenciae.common import BaseInfluenceModel, KfacIHVP
+from deel.influenciae.common import (
+    BaseInfluenceModel, EkfacIHVP, EkfacIHVPFactory, IHVPCalculator, KfacIHVP, KfacIHVPFactory,
+)
 from deel.influenciae.common._kfac_layout import (
     LayerParameterMap, assemble_flat_gradients, pack_layer_gradient, pack_partition_gradients, unpack_layer_gradient,
 )
+from deel.influenciae.influence import SecondOrderInfluenceCalculator
 
 pytestmark = pytest.mark.pytorch
 
@@ -279,3 +283,249 @@ def test_empirical_kfac_dense_oracle():
     np.testing.assert_allclose(fit._compute_ihvp_single_batch((raw,), False), expected, atol=1e-10)
     with torch.inference_mode(), pytest.raises(RuntimeError, match="inference_mode"):
         KfacIHVP(model, [(x, y)])
+
+
+def test_second_order_rejects_kfac_and_ekfac():
+    class Unavailable:
+        def __iter__(self):
+            pytest.fail("SecondOrderInfluenceCalculator must reject K-FAC/EK-FAC before fitting")
+
+    dense = torch.nn.Linear(2, 2)
+    model = BaseInfluenceModel(dense, loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.tensor([[1., 0.], [0., 1.], [1., 1.], [2., -1.]])
+    y = torch.tensor([[0., 1.], [1., 0.], [0., 0.], [1., 1.]])
+    train_loader = DataLoader(TensorDataset(x, y), batch_size=2)
+    group_loader = DataLoader(TensorDataset(x[:2], y[:2]), batch_size=2)
+
+    for spec in (
+        "kfac", "ekfac", IHVPCalculator.Kfac, IHVPCalculator.Ekfac, KfacIHVPFactory(), EkfacIHVPFactory(),
+    ):
+        with pytest.raises(ValueError, match="SecondOrderInfluenceCalculator"):
+            SecondOrderInfluenceCalculator(model, Unavailable(), ihvp_calculator=spec)
+
+    for built in (KfacIHVP(model, [(x, y)]), EkfacIHVP(model, [(x, y)])):
+        with pytest.raises(ValueError, match="SecondOrderInfluenceCalculator"):
+            SecondOrderInfluenceCalculator(model, train_loader, ihvp_calculator=built)
+
+    exact = SecondOrderInfluenceCalculator(model, train_loader, ihvp_calculator="exact")
+    vec = exact.compute_influence_vector_group(group_loader)
+    assert vec.shape == (1, model.nb_params)
+    assert torch.isfinite(vec).all()
+
+
+def test_ihvp_factories_round_trip():
+    core = torch.nn.Sequential(torch.nn.Linear(2, 2, dtype=torch.float64), torch.nn.Linear(2, 2, dtype=torch.float64))
+    model = BaseInfluenceModel(core, loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.tensor([[1., 0.], [0., 2.], [1., 1.]], dtype=torch.float64)
+    y = torch.tensor([[0., 1.], [1., 0.], [2., 1.]], dtype=torch.float64)
+    raw = torch.arange(model.nb_params, dtype=torch.float64).reshape(1, model.nb_params)
+
+    kfac_built = KfacIHVPFactory(damping=0.25, target_layers=[1]).build(model, [(x, y)])
+    kfac_direct = KfacIHVP(model, [(x, y)], damping=0.25, target_layers=[1])
+    torch.testing.assert_close(kfac_built.precondition_gradient(raw), kfac_direct.precondition_gradient(raw))
+
+    ekfac_rel = EkfacIHVPFactory(damping_mode="relative").build(model, [(x, y)])
+    ekfac_rel_direct = EkfacIHVP(model, [(x, y)], damping_mode="relative")
+    assert ekfac_rel.damping == 0.1
+    assert ekfac_rel.damping_mode == "relative"
+    torch.testing.assert_close(ekfac_rel.precondition_gradient(raw), ekfac_rel_direct.precondition_gradient(raw))
+
+    ekfac_sub = EkfacIHVPFactory(damping=0.2, n_ekfac_samples=2).build(model, [(x, y)])
+    ekfac_sub_direct = EkfacIHVP(model, [(x, y)], damping=0.2, n_ekfac_samples=2)
+    torch.testing.assert_close(ekfac_sub.precondition_gradient(raw), ekfac_sub_direct.precondition_gradient(raw))
+
+
+def test_module_partitioning_and_cpu_offload_parity():
+    core = torch.nn.Sequential(torch.nn.Linear(2, 2, dtype=torch.float64), torch.nn.Linear(2, 2, dtype=torch.float64))
+    model = BaseInfluenceModel(core, loss_function=torch.nn.MSELoss(reduction="none"))
+    data = [
+        (
+            torch.tensor([[1., 0.], [0., 2.]], dtype=torch.float64),
+            torch.tensor([[0., 1.], [1., 0.]], dtype=torch.float64),
+        ),
+        (torch.tensor([[1., 1.]], dtype=torch.float64), torch.tensor([[2., 1.]], dtype=torch.float64)),
+    ]
+    raw = torch.arange(model.nb_params, dtype=torch.float64).reshape(1, model.nb_params)
+
+    with pytest.raises(TypeError, match="re-iterable"):
+        KfacIHVP(model, iter(data), module_partition_size=1)
+    single_pass = KfacIHVP(model, iter(data), damping=0.2, module_partition_size=2)
+    assert single_pass.cardinality == 2
+
+    for ihvp_cls in (KfacIHVP, EkfacIHVP):
+        base = ihvp_cls(model, data, damping=0.2)
+        partitioned = ihvp_cls(model, data, damping=0.2, module_partition_size=1)
+        offloaded = ihvp_cls(model, data, damping=0.2, offload_activations_to_cpu=True)
+        torch.testing.assert_close(partitioned.precondition_gradient(raw), base.precondition_gradient(raw))
+        torch.testing.assert_close(offloaded.precondition_gradient(raw), base.precondition_gradient(raw))
+
+
+def test_kfac_zero_damping_subnormal_and_bool_rejection():
+    dense = torch.nn.Linear(2, 2, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        dense.weight.fill_(1)
+    model = BaseInfluenceModel(dense, loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.tensor([[1., 2.], [2., 4.]], dtype=torch.float64)
+    y = torch.tensor([[0., 1.], [1., 0.]], dtype=torch.float64)
+    fit_zero = KfacIHVP(model, [(x, y)], damping=0.0, singular_block_policy="zero")
+    curvature = np.kron(fit_zero.factors.G[0].numpy(), fit_zero.factors.A[0].numpy())
+    raw = torch.tensor([[1., 2., 3., 4.]], dtype=torch.float64)
+    expected = np.linalg.pinv(curvature) @ raw.numpy().T
+    np.testing.assert_allclose(fit_zero._compute_ihvp_single_batch((raw,), False), expected, atol=1e-10)
+    with pytest.raises(ValueError, match="Singular"):
+        KfacIHVP(model, [(x, y)], damping=0.0, singular_block_policy="raise")
+
+    class Conditional(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.used = torch.nn.Linear(2, 2)
+            self.unused = torch.nn.Linear(2, 2)
+
+        def forward(self, inputs):
+            return self.used(inputs)
+
+    cond_model = BaseInfluenceModel(Conditional(), loss_function=torch.nn.MSELoss(reduction="none"))
+    x32 = torch.eye(2)
+    subnormal = KfacIHVP(cond_model, [(x32, x32)], damping=1e-45, singular_block_policy="zero")
+    solved = subnormal.precondition_gradient(torch.ones((1, cond_model.nb_params)))
+    assert torch.isfinite(solved).all()
+    torch.testing.assert_close(solved[:, 6:], torch.zeros((1, 6)))
+    with pytest.raises(ValueError, match="Singular"):
+        KfacIHVP(cond_model, [(x32, x32)], damping=1e-45, singular_block_policy="raise")
+
+    for bad_damping in (True, False):
+        with pytest.raises(ValueError, match="damping"):
+            KfacIHVP(cond_model, [(x32, x32)], damping=bad_damping)
+        with pytest.raises(ValueError, match="damping"):
+            EkfacIHVP(cond_model, [(x32, x32)], damping=bad_damping)
+
+
+def test_nested_targets_batch_size():
+    dense = torch.nn.Linear(2, 2, dtype=torch.float64)
+    x = torch.tensor([[1., 0.], [0., 2.]], dtype=torch.float64)
+    y = torch.tensor([[0., 1.], [1., 0.]], dtype=torch.float64)
+    flat_model = BaseInfluenceModel(dense, loss_function=lambda p, t: (p - t).square())
+    nested_model = BaseInfluenceModel(dense, loss_function=lambda p, t: (p - t["main"]).square())
+    raw = torch.arange(flat_model.nb_params, dtype=torch.float64).reshape(1, flat_model.nb_params)
+    for ihvp_cls in (KfacIHVP, EkfacIHVP):
+        ref = ihvp_cls(flat_model, [(x, y)], damping=0.2)
+        nested = ihvp_cls(nested_model, [(x, {"main": y})], damping=0.2)
+        torch.testing.assert_close(nested.precondition_gradient(raw), ref.precondition_gradient(raw))
+
+
+def test_ekfac_correction_prefix_omitting_conditional_layer():
+    class ConditionalBranch(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.always = torch.nn.Linear(2, 2, dtype=torch.float64)
+            self.branch = torch.nn.Linear(2, 2, dtype=torch.float64)
+            with torch.no_grad():
+                self.always.weight.fill_(1)
+                self.always.bias.zero_()
+                self.branch.weight.fill_(1)
+                self.branch.bias.zero_()
+
+        def forward(self, inputs):
+            out = self.always(inputs)
+            if float(inputs[:, 0].sum()) > 0.0:
+                out = out + self.branch(inputs)
+            return out
+
+    core = ConditionalBranch()
+    model = BaseInfluenceModel(core, loss_function=torch.nn.MSELoss(reduction="none"))
+    x_off = torch.tensor([[-1., 0.], [-2., 1.]], dtype=torch.float64)
+    y_off = torch.tensor([[0., 1.], [1., 0.]], dtype=torch.float64)
+    x_on = torch.tensor([[1., 0.], [2., 1.]], dtype=torch.float64)
+    y_on = torch.tensor([[0., 1.], [1., 2.]], dtype=torch.float64)
+    data = [(x_off, y_off), (x_on, y_on)]
+
+    omitted = EkfacIHVP(model, data, n_ekfac_samples=2, damping_mode="relative", singular_block_policy="zero")
+    branch_info = next(info for info in omitted.layer_map.layers_info if info.layer is core.branch)
+    branch_idx = branch_info.layer_idx
+    torch.testing.assert_close(
+        omitted.factors.Lambda_corrected[branch_idx], torch.zeros_like(omitted.factors.Lambda_corrected[branch_idx]),
+    )
+    ones = torch.ones((1, model.nb_params), dtype=torch.float64)
+    w_start, w_end = branch_info.weight_span
+    b_start, b_end = branch_info.bias_span
+    rel_out = omitted.precondition_gradient(ones)
+    torch.testing.assert_close(rel_out[:, w_start:w_end], torch.zeros((1, w_end - w_start), dtype=torch.float64))
+    torch.testing.assert_close(rel_out[:, b_start:b_end], torch.zeros((1, b_end - b_start), dtype=torch.float64))
+
+    with pytest.raises(ValueError, match="Singular"):
+        EkfacIHVP(model, data, n_ekfac_samples=2, damping_mode="relative", singular_block_policy="raise")
+
+    scalar_omitted = EkfacIHVP(model, data, n_ekfac_samples=2, damping=0.5, damping_mode="scalar")
+    scalar_out = scalar_omitted.precondition_gradient(ones)
+    torch.testing.assert_close(scalar_out[:, w_start:w_end], torch.full((1, w_end - w_start), 2.0, dtype=torch.float64))
+    torch.testing.assert_close(scalar_out[:, b_start:b_end], torch.full((1, b_end - b_start), 2.0, dtype=torch.float64))
+
+    partial = EkfacIHVP(model, data, n_ekfac_samples=3, damping=0.5)
+    direct = pack_layer_gradient(model.batch_jacobian_tensor((x_on[:1], y_on[:1])), branch_info, model.backend)
+    rotated = partial.factors.Q_G[branch_idx].T @ direct @ partial.factors.Q_A[branch_idx]
+    torch.testing.assert_close(partial.factors.Lambda_corrected[branch_idx], rotated.square().sum(dim=0) / 3.0)
+
+
+def test_ekfac_unequal_layer_scales_scalar_vs_relative():
+    class ParallelScales(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.small = torch.nn.Linear(2, 2, bias=False, dtype=torch.float64)
+            self.large = torch.nn.Linear(2, 2, bias=False, dtype=torch.float64)
+            with torch.no_grad():
+                self.small.weight.fill_(1)
+                self.large.weight.fill_(1)
+
+        def forward(self, inputs):
+            return self.small(inputs * 0.01) + self.large(inputs)
+
+    core = ParallelScales()
+    model = BaseInfluenceModel(core, loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.tensor([[1., 0.], [0., 2.], [1., 1.]], dtype=torch.float64)
+    y = torch.tensor([[0., 1.], [2., 0.], [1., 3.]], dtype=torch.float64)
+
+    scalar = EkfacIHVP(model, [(x, y)], damping=0.5, damping_mode="scalar")
+    relative = EkfacIHVP(model, [(x, y)], damping=0.1, damping_mode="relative")
+    by_layer = {info.layer: info.layer_idx for info in scalar.layer_map.layers_info}
+    small_idx, large_idx = by_layer[core.small], by_layer[core.large]
+
+    lam_small = scalar.factors.Lambda_corrected[small_idx]
+    lam_large = scalar.factors.Lambda_corrected[large_idx]
+    torch.testing.assert_close(lam_large, 1e4 * lam_small)
+    torch.testing.assert_close(scalar._operator.inv_eigs[small_idx], 1.0 / (lam_small + 0.5))
+    torch.testing.assert_close(scalar._operator.inv_eigs[large_idx], 1.0 / (lam_large + 0.5))
+    torch.testing.assert_close(
+        relative._operator.inv_eigs[small_idx], 1.0 / (lam_small + 0.1 * lam_small.mean()),
+    )
+    torch.testing.assert_close(
+        relative._operator.inv_eigs[large_idx], 1.0 / (lam_large + 0.1 * lam_large.mean()),
+    )
+    torch.testing.assert_close(
+        relative._operator.inv_eigs[small_idx] / relative._operator.inv_eigs[large_idx],
+        torch.full_like(lam_small, 1e4),
+    )
+    scalar_ratio = scalar._operator.inv_eigs[small_idx] / scalar._operator.inv_eigs[large_idx]
+    assert not torch.allclose(scalar_ratio, torch.full_like(lam_small, 1e4), rtol=1e-2)
+
+
+def test_ekfac_correction_sums_shared_calls_before_squaring():
+    class Shared(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dense = torch.nn.Linear(2, 2, dtype=torch.float64)
+
+        def forward(self, inputs):
+            return self.dense(inputs) + self.dense(inputs * 2)
+
+    model = BaseInfluenceModel(Shared(), loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.tensor([[1., 0.], [2., 1.], [0., 1.]], dtype=torch.float64)
+    y = torch.zeros_like(x)
+    with pytest.raises(TypeError, match="re-iterable"):
+        EkfacIHVP(model, iter([(x, y)]))
+    fit = EkfacIHVP(model, [(x, y)], n_ekfac_samples=2, damping_mode="relative")
+    info, = fit.layer_map.layers_info
+    grads = model.batch_jacobian_tensor((x[:2], y[:2]))
+    direct = pack_layer_gradient(grads, info, model.backend)
+    rotated = fit.factors.Q_G[0].T @ direct @ fit.factors.Q_A[0]
+    torch.testing.assert_close(fit.factors.Lambda_corrected[0], rotated.square().mean(dim=0))
+    assert fit.damping == 0.1

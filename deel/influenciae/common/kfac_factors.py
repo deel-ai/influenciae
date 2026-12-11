@@ -13,8 +13,9 @@ import numpy as np
 
 from .._optional_imports import import_optional_module
 from ..types import DatasetLike, Tensor
-from ..utils.partitioning import as_batch_tuple, chunk_items, is_one_shot
-from ._kfac_layout import LayerInfo, LayerParameterMap, assemble_flat_gradients, pack_layer_gradient, unpack_layer_gradient
+from ..utils.partitioning import as_batch_tuple, chunk_items, is_one_shot, slice_batch
+from ._kfac_layout import LayerInfo, LayerParameterMap, _swap_matrix_axes
+from ._kfac_layout import assemble_flat_gradients, pack_layer_gradient, unpack_layer_gradient
 from .backend import BaseBackend, Framework
 from .model_wrappers import BaseInfluenceModel
 
@@ -243,6 +244,74 @@ def _accumulate_factors(factors, model, train_dataset, partition, capture, offlo
             weight, _ = backend.get_layer_weight_and_bias(info.layer)
             factors.A[idx] = backend.to_device(backend.zeros((info.n_in_eff, info.n_in_eff), weight.dtype), weight)
             factors.G[idx] = backend.to_device(backend.zeros((info.n_out, info.n_out), weight.dtype), weight)
+
+
+def fit_ekfac_factors(
+    model: BaseInfluenceModel,
+    train_dataset: DatasetLike,
+    layer_map: LayerParameterMap,
+    n_ekfac_samples: Optional[int] = None,
+    module_partition_size: Optional[int] = None,
+    offload_activations_to_cpu: bool = False,
+) -> FittedKroneckerFactors:
+    """Fit the Kronecker eigenbasis and replay data to correct its spectrum."""
+    if n_ekfac_samples is not None and (
+        isinstance(n_ekfac_samples, bool) or not isinstance(n_ekfac_samples, Integral) or n_ekfac_samples <= 0
+    ):
+        raise ValueError("n_ekfac_samples must be a positive integer or None.")
+    if is_one_shot(train_dataset):
+        raise TypeError("EK-FAC fitting requires a re-iterable train_dataset.")
+    factors = fit_kfac_factors(model, train_dataset, layer_map, module_partition_size, offload_activations_to_cpu)
+    factors.method = "ekfac"
+    factors.n_ekfac_samples = n_ekfac_samples
+    capture = _capture_module(model.backend)
+    corrected = {}
+    with _without_autocast(model):
+        for partition in _fit_partitions(layer_map, train_dataset, module_partition_size):
+            corrected.update(_correct_spectrum(
+                factors, model, train_dataset, partition, capture, offload_activations_to_cpu,
+            ))
+    factors.Lambda_corrected = corrected
+    return factors
+
+
+def _correct_spectrum(factors, model, train_dataset, partition, capture, offload):
+    backend = model.backend
+    n_samples = 0
+    cap = factors.n_ekfac_samples
+    sums = {}
+    for batch in train_dataset:
+        inputs, targets, sample_weight = model.process_batch_for_loss_fn(as_batch_tuple(batch))
+        batch_size = _infer_batch_size(inputs, targets, backend)
+        if cap is not None and batch_size > cap - n_samples:
+            inputs, targets, sample_weight = slice_batch((inputs, targets, sample_weight), 0, cap - n_samples, batch_size)
+            batch_size = cap - n_samples
+        n_samples += batch_size
+        calls = capture.capture_batch(model, inputs, targets, sample_weight, partition, offload) if partition else {}
+        for info in partition:
+            idx = info.layer_idx
+            per_example = None
+            for activation, delta in calls.get(idx, ()):
+                a, d, _ = _invocation_rows(model, capture, info, activation, delta, batch_size)
+                gradient = backend.matmul(_swap_matrix_axes(d, backend), a)
+                per_example = gradient if per_example is None else per_example + gradient
+            if per_example is not None:
+                # All calls contribute to the same per-example gradient, including cross-call terms.
+                q_g_t = backend.transpose(factors.Q_G[idx])
+                rotated = backend.matmul(backend.matmul(q_g_t, per_example), factors.Q_A[idx])
+                sums[idx] = sums.get(idx, 0) + backend.reduce_sum(rotated * rotated, axis=0)
+        if n_samples == cap:
+            break
+    if n_samples == 0:
+        raise ValueError("EK-FAC's correction pass received no samples; check that train_dataset can be replayed.")
+    corrected = {}
+    for info in partition:
+        idx = info.layer_idx
+        if idx in sums:
+            corrected[idx] = sums[idx] / n_samples
+        else:
+            corrected[idx] = backend.zeros_like(backend.outer(factors.Lambda_G[idx], factors.Lambda_A[idx]))
+    return corrected
 
 
 def _safe_inverse_eigenvalues(

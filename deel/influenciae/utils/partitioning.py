@@ -24,3 +24,13 @@ def chunk_items(items: Sequence[T], chunk_size: int) -> Iterator[Sequence[T]]:
     """Yield contiguous chunks of at most ``chunk_size`` items."""
     for start in range(0, len(items), chunk_size):
         yield items[start:start + chunk_size]
+
+
+def slice_batch(value, start: int, end: int, batch_size: int):
+    """Slice batch-aligned leaves, retaining scalar and shared values."""
+    if isinstance(value, dict):
+        return {key: slice_batch(item, start, end, batch_size) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return type(value)(slice_batch(item, start, end, batch_size) for item in value)
+    shape = getattr(value, "shape", ())
+    return value[start:end] if len(shape) and shape[0] == batch_size else value
