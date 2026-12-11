@@ -18,7 +18,7 @@ from .base_group_influence import BaseGroupInfluenceCalculator
 from ..common import ExactIHVP, ConjugateGradientDescentIHVP, LissaIHVP
 from ..common import InfluenceModel
 from ..common import InverseHessianVectorProduct, InverseHessianVectorProductFactory, IHVPCalculator
-from ..common import KfacIHVP, KfacIHVPFactory
+from ..common import EkfacIHVP, EkfacIHVPFactory, KfacIHVP, KfacIHVPFactory
 
 from ..types import DatasetLike, Tensor
 
@@ -66,8 +66,10 @@ class SecondOrderInfluenceCalculator(BaseGroupInfluenceCalculator):
             shuffle_buffer_size: Optional[int] = 10000
     ):
 
-        if ihvp_calculator in ("kfac", IHVPCalculator.Kfac) or isinstance(ihvp_calculator, (KfacIHVP, KfacIHVPFactory)):
-            raise ValueError("K-FAC is not supported by SecondOrderInfluenceCalculator.")
+        if ihvp_calculator in ("kfac", "ekfac", IHVPCalculator.Kfac, IHVPCalculator.Ekfac) or isinstance(
+            ihvp_calculator, (KfacIHVP, EkfacIHVP, KfacIHVPFactory, EkfacIHVPFactory),
+        ):
+            raise ValueError("K-FAC and EK-FAC are not supported by SecondOrderInfluenceCalculator.")
         super().__init__(
             model,
             dataset,

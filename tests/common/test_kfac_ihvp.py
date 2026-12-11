@@ -7,10 +7,13 @@ import numpy as np
 import pytest
 import tensorflow as tf
 
-from deel.influenciae.common import BaseInfluenceModel, KfacIHVP
+from deel.influenciae.common import (
+    BaseInfluenceModel, EkfacIHVP, EkfacIHVPFactory, IHVPCalculator, KfacIHVP, KfacIHVPFactory,
+)
 from deel.influenciae.common._kfac_layout import (
     LayerParameterMap, assemble_flat_gradients, pack_layer_gradient, pack_partition_gradients, unpack_layer_gradient,
 )
+from deel.influenciae.influence import SecondOrderInfluenceCalculator
 
 pytestmark = pytest.mark.tensorflow
 
@@ -266,3 +269,251 @@ def test_empirical_kfac_dense_oracle():
     raw = tf.reshape(tf.range(12, dtype=tf.float64), (2, 6))
     expected = np.linalg.solve(curvature + 0.2 * np.eye(6), raw.numpy().T)
     np.testing.assert_allclose(fit._compute_ihvp_single_batch((raw,), False), expected, atol=1e-10)
+
+
+def test_second_order_rejects_kfac_and_ekfac():
+    class Unavailable:
+        def __iter__(self):
+            pytest.fail("SecondOrderInfluenceCalculator must reject K-FAC/EK-FAC before fitting")
+
+    core = tf.keras.Sequential([tf.keras.layers.Input((2,)), tf.keras.layers.Dense(2)])
+    model = BaseInfluenceModel(core, loss_function=tf.keras.losses.MeanSquaredError(reduction="none"))
+    x = tf.constant([[1., 0.], [0., 1.], [1., 1.], [2., -1.]], dtype=tf.float32)
+    y = tf.constant([[0., 1.], [1., 0.], [0., 0.], [1., 1.]], dtype=tf.float32)
+    train_ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(2)
+    group_ds = tf.data.Dataset.from_tensor_slices((x[:2], y[:2])).batch(2)
+
+    for spec in (
+        "kfac", "ekfac", IHVPCalculator.Kfac, IHVPCalculator.Ekfac, KfacIHVPFactory(), EkfacIHVPFactory(),
+    ):
+        with pytest.raises(ValueError, match="SecondOrderInfluenceCalculator"):
+            SecondOrderInfluenceCalculator(model, Unavailable(), ihvp_calculator=spec)
+
+    for built in (KfacIHVP(model, [(x, y)]), EkfacIHVP(model, [(x, y)])):
+        with pytest.raises(ValueError, match="SecondOrderInfluenceCalculator"):
+            SecondOrderInfluenceCalculator(model, train_ds, ihvp_calculator=built)
+
+    exact = SecondOrderInfluenceCalculator(model, train_ds, ihvp_calculator="exact")
+    vec = exact.compute_influence_vector_group(group_ds)
+    assert vec.shape == (1, model.nb_params)
+    assert np.all(np.isfinite(vec.numpy()))
+
+
+def test_ihvp_factories_round_trip():
+    core = tf.keras.Sequential([
+        tf.keras.layers.Input((2,), dtype="float64"),
+        tf.keras.layers.Dense(2, dtype="float64"),
+        tf.keras.layers.Dense(2, dtype="float64"),
+    ])
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    x = tf.constant([[1., 0.], [0., 2.], [1., 1.]], dtype=tf.float64)
+    y = tf.constant([[0., 1.], [1., 0.], [2., 1.]], dtype=tf.float64)
+    raw = tf.reshape(tf.range(model.nb_params, dtype=tf.float64), (1, model.nb_params))
+
+    kfac_built = KfacIHVPFactory(damping=0.25, target_layers=[1]).build(model, [(x, y)])
+    kfac_direct = KfacIHVP(model, [(x, y)], damping=0.25, target_layers=[1])
+    np.testing.assert_allclose(
+        kfac_built.precondition_gradient(raw), kfac_direct.precondition_gradient(raw), atol=1e-10,
+    )
+
+    ekfac_rel = EkfacIHVPFactory(damping_mode="relative").build(model, [(x, y)])
+    ekfac_rel_direct = EkfacIHVP(model, [(x, y)], damping_mode="relative")
+    assert ekfac_rel.damping == 0.1
+    assert ekfac_rel.damping_mode == "relative"
+    np.testing.assert_allclose(
+        ekfac_rel.precondition_gradient(raw), ekfac_rel_direct.precondition_gradient(raw), atol=1e-10,
+    )
+
+    ekfac_sub = EkfacIHVPFactory(damping=0.2, n_ekfac_samples=2).build(model, [(x, y)])
+    ekfac_sub_direct = EkfacIHVP(model, [(x, y)], damping=0.2, n_ekfac_samples=2)
+    np.testing.assert_allclose(
+        ekfac_sub.precondition_gradient(raw), ekfac_sub_direct.precondition_gradient(raw), atol=1e-10,
+    )
+
+
+def test_module_partitioning_and_cpu_offload_parity():
+    core = tf.keras.Sequential([
+        tf.keras.layers.Input((2,), dtype="float64"),
+        tf.keras.layers.Dense(2, dtype="float64"),
+        tf.keras.layers.Dense(2, dtype="float64"),
+    ])
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    data = [
+        (tf.constant([[1., 0.], [0., 2.]], dtype=tf.float64), tf.constant([[0., 1.], [1., 0.]], dtype=tf.float64)),
+        (tf.constant([[1., 1.]], dtype=tf.float64), tf.constant([[2., 1.]], dtype=tf.float64)),
+    ]
+    raw = tf.reshape(tf.range(model.nb_params, dtype=tf.float64), (1, model.nb_params))
+
+    with pytest.raises(TypeError, match="re-iterable"):
+        KfacIHVP(model, iter(data), module_partition_size=1)
+    single_pass = KfacIHVP(model, iter(data), damping=0.2, module_partition_size=2)
+    assert single_pass.cardinality == 2
+
+    for ihvp_cls in (KfacIHVP, EkfacIHVP):
+        base = ihvp_cls(model, data, damping=0.2)
+        partitioned = ihvp_cls(model, data, damping=0.2, module_partition_size=1)
+        offloaded = ihvp_cls(model, data, damping=0.2, offload_activations_to_cpu=True)
+        np.testing.assert_allclose(
+            partitioned.precondition_gradient(raw), base.precondition_gradient(raw), atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            offloaded.precondition_gradient(raw), base.precondition_gradient(raw), atol=1e-10,
+        )
+
+
+def test_kfac_zero_damping_subnormal_and_bool_rejection():
+    dense = tf.keras.layers.Dense(2, use_bias=False, dtype="float64", kernel_initializer="ones")
+    core = tf.keras.Sequential([tf.keras.layers.Input((2,), dtype="float64"), dense])
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    x = tf.constant([[1., 2.], [2., 4.]], dtype=tf.float64)
+    y = tf.constant([[0., 1.], [1., 0.]], dtype=tf.float64)
+    fit_zero = KfacIHVP(model, [(x, y)], damping=0.0, singular_block_policy="zero")
+    idx = fit_zero.layer_map.layers_info[0].layer_idx
+    native_to_canonical = [0, 2, 1, 3]
+    curvature = np.kron(fit_zero.factors.G[idx], fit_zero.factors.A[idx])[
+        np.ix_(native_to_canonical, native_to_canonical)
+    ]
+    raw = tf.constant([[1., 2., 3., 4.]], dtype=tf.float64)
+    expected = np.linalg.pinv(curvature) @ raw.numpy().T
+    np.testing.assert_allclose(fit_zero._compute_ihvp_single_batch((raw,), False), expected, atol=1e-10)
+    with pytest.raises(ValueError, match="Singular"):
+        KfacIHVP(model, [(x, y)], damping=0.0, singular_block_policy="raise")
+
+    zero_core = tf.keras.Sequential([
+        tf.keras.layers.Input((2,), dtype="float32"),
+        tf.keras.layers.Dense(2, use_bias=False, dtype="float32", kernel_initializer="zeros"),
+    ])
+    zero_model = BaseInfluenceModel(zero_core, loss_function=lambda t, p: tf.square(t - p))
+    x32 = tf.eye(2, dtype=tf.float32)
+    y32 = tf.zeros((2, 2), dtype=tf.float32)
+    subnormal = KfacIHVP(zero_model, [(x32, y32)], damping=1e-45, singular_block_policy="zero")
+    solved = subnormal.precondition_gradient(tf.ones((1, zero_model.nb_params), dtype=tf.float32)).numpy()
+    assert np.all(np.isfinite(solved))
+    np.testing.assert_array_equal(solved, np.zeros((1, zero_model.nb_params), dtype=np.float32))
+    with pytest.raises(ValueError, match="Singular"):
+        KfacIHVP(zero_model, [(x32, y32)], damping=1e-45, singular_block_policy="raise")
+
+    for bad_damping in (True, False):
+        with pytest.raises(ValueError, match="damping"):
+            KfacIHVP(zero_model, [(x32, y32)], damping=bad_damping)
+        with pytest.raises(ValueError, match="damping"):
+            EkfacIHVP(zero_model, [(x32, y32)], damping=bad_damping)
+
+
+def test_nested_targets_batch_size():
+    core = tf.keras.Sequential([
+        tf.keras.layers.Input((2,), dtype="float64"), tf.keras.layers.Dense(2, dtype="float64"),
+    ])
+    x = tf.constant([[1., 0.], [0., 2.]], dtype=tf.float64)
+    y = tf.constant([[0., 1.], [1., 0.]], dtype=tf.float64)
+    flat_model = BaseInfluenceModel(core, loss_function=lambda t, p: tf.square(t - p))
+    nested_model = BaseInfluenceModel(core, loss_function=lambda t, p: tf.square(t["main"] - p))
+    raw = tf.reshape(tf.range(flat_model.nb_params, dtype=tf.float64), (1, flat_model.nb_params))
+    for ihvp_cls in (KfacIHVP, EkfacIHVP):
+        ref = ihvp_cls(flat_model, [(x, y)], damping=0.2)
+        nested = ihvp_cls(nested_model, [(x, {"main": y})], damping=0.2)
+        np.testing.assert_allclose(nested.precondition_gradient(raw), ref.precondition_gradient(raw), atol=1e-10)
+
+
+def test_ekfac_correction_prefix_omitting_conditional_layer():
+    class ConditionalBranch(tf.keras.Model):
+        def __init__(self):
+            super().__init__()
+            self.always = tf.keras.layers.Dense(2, dtype="float64", kernel_initializer="ones")
+            self.branch = tf.keras.layers.Dense(2, dtype="float64", kernel_initializer="ones")
+
+        def call(self, inputs, training=False):
+            out = self.always(inputs)
+            if float(tf.reduce_sum(inputs[:, 0])) > 0.0:
+                out = out + self.branch(inputs)
+            return out
+
+    x_off = tf.constant([[-1., 0.], [-2., 1.]], dtype=tf.float64)
+    y_off = tf.constant([[0., 1.], [1., 0.]], dtype=tf.float64)
+    x_on = tf.constant([[1., 0.], [2., 1.]], dtype=tf.float64)
+    y_on = tf.constant([[0., 1.], [1., 2.]], dtype=tf.float64)
+    core = ConditionalBranch()
+    core(x_on, training=False)
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    data = [(x_off, y_off), (x_on, y_on)]
+
+    omitted = EkfacIHVP(model, data, n_ekfac_samples=2, damping_mode="relative", singular_block_policy="zero")
+    branch_info = next(info for info in omitted.layer_map.layers_info if info.layer is core.branch)
+    branch_idx = branch_info.layer_idx
+    np.testing.assert_array_equal(omitted.factors.Lambda_corrected[branch_idx], 0.0)
+    ones = tf.ones((1, model.nb_params), dtype=tf.float64)
+    w_start, w_end = branch_info.weight_span
+    b_start, b_end = branch_info.bias_span
+    rel_out = omitted.precondition_gradient(ones).numpy()
+    np.testing.assert_array_equal(rel_out[:, w_start:w_end], 0.0)
+    np.testing.assert_array_equal(rel_out[:, b_start:b_end], 0.0)
+
+    with pytest.raises(ValueError, match="Singular"):
+        EkfacIHVP(model, data, n_ekfac_samples=2, damping_mode="relative", singular_block_policy="raise")
+
+    scalar_omitted = EkfacIHVP(model, data, n_ekfac_samples=2, damping=0.5, damping_mode="scalar")
+    scalar_out = scalar_omitted.precondition_gradient(ones).numpy()
+    np.testing.assert_allclose(scalar_out[:, w_start:w_end], 2.0, atol=1e-10)
+    np.testing.assert_allclose(scalar_out[:, b_start:b_end], 2.0, atol=1e-10)
+
+    partial = EkfacIHVP(model, data, n_ekfac_samples=3, damping=0.5)
+    direct = pack_layer_gradient(model.batch_jacobian_tensor((x_on[:1], y_on[:1])), branch_info, model.backend)
+    rotated = (
+        np.asarray(partial.factors.Q_G[branch_idx]).T
+        @ np.asarray(direct)
+        @ np.asarray(partial.factors.Q_A[branch_idx])
+    )
+    np.testing.assert_allclose(
+        partial.factors.Lambda_corrected[branch_idx], (rotated ** 2).sum(axis=0) / 3.0, atol=1e-10,
+    )
+
+
+def test_ekfac_unequal_layer_scales_scalar_vs_relative():
+    inp = tf.keras.Input((2,), dtype="float64")
+    small = tf.keras.layers.Dense(2, use_bias=False, dtype="float64", kernel_initializer="ones")
+    large = tf.keras.layers.Dense(2, use_bias=False, dtype="float64", kernel_initializer="ones")
+    core = tf.keras.Model(inp, small(inp * 0.01) + large(inp))
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    x = tf.constant([[1., 0.], [0., 2.], [1., 1.]], dtype=tf.float64)
+    y = tf.constant([[0., 1.], [2., 0.], [1., 3.]], dtype=tf.float64)
+
+    scalar = EkfacIHVP(model, [(x, y)], damping=0.5, damping_mode="scalar")
+    relative = EkfacIHVP(model, [(x, y)], damping=0.1, damping_mode="relative")
+    by_layer = {info.layer: info.layer_idx for info in scalar.layer_map.layers_info}
+    small_idx, large_idx = by_layer[small], by_layer[large]
+
+    lam_small = np.asarray(scalar.factors.Lambda_corrected[small_idx])
+    lam_large = np.asarray(scalar.factors.Lambda_corrected[large_idx])
+    np.testing.assert_allclose(lam_large, 1e4 * lam_small, rtol=1e-10)
+    np.testing.assert_allclose(scalar._operator.inv_eigs[small_idx], 1.0 / (lam_small + 0.5), rtol=1e-10)
+    np.testing.assert_allclose(scalar._operator.inv_eigs[large_idx], 1.0 / (lam_large + 0.5), rtol=1e-10)
+    np.testing.assert_allclose(
+        relative._operator.inv_eigs[small_idx], 1.0 / (lam_small + 0.1 * np.mean(lam_small)), rtol=1e-10,
+    )
+    np.testing.assert_allclose(
+        relative._operator.inv_eigs[large_idx], 1.0 / (lam_large + 0.1 * np.mean(lam_large)), rtol=1e-10,
+    )
+    np.testing.assert_allclose(
+        np.asarray(relative._operator.inv_eigs[small_idx]) / np.asarray(relative._operator.inv_eigs[large_idx]),
+        1e4,
+        rtol=1e-10,
+    )
+    scalar_ratio = np.asarray(scalar._operator.inv_eigs[small_idx]) / np.asarray(scalar._operator.inv_eigs[large_idx])
+    assert not np.allclose(scalar_ratio, 1e4, rtol=1e-2)
+
+
+def test_ekfac_correction_sums_shared_calls_before_squaring():
+    inputs = tf.keras.Input((2,), dtype="float64")
+    shared = tf.keras.layers.Dense(2, dtype="float64", kernel_initializer="ones")
+    core = tf.keras.Model(inputs, shared(inputs) + shared(inputs * 2))
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    x = tf.constant([[1., 0.], [2., 1.], [0., 1.]], dtype=tf.float64)
+    y = tf.zeros_like(x)
+    fit = EkfacIHVP(model, [(x, y)], n_ekfac_samples=2, damping_mode="relative")
+    info, = fit.layer_map.layers_info
+    grads = model.batch_jacobian_tensor((x[:2], y[:2]))
+    direct = pack_layer_gradient(grads, info, model.backend)
+    idx = info.layer_idx
+    rotated = np.asarray(fit.factors.Q_G[idx]).T @ np.asarray(direct) @ np.asarray(fit.factors.Q_A[idx])
+    np.testing.assert_allclose(fit.factors.Lambda_corrected[idx], (rotated ** 2).mean(axis=0), atol=1e-10)
+    assert fit.damping == 0.1

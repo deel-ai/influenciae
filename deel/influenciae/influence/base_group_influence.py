@@ -111,7 +111,7 @@ class BaseGroupInfluenceCalculator:
 
     def _build_ihvp(self, ihvp_calculator: IHVPCalculator) -> InverseHessianVectorProduct:
         """Instantiate IHVP calculators from enum values."""
-        if ihvp_calculator in (IHVPCalculator.Exact, IHVPCalculator.Kfac):
+        if ihvp_calculator in (IHVPCalculator.Exact, IHVPCalculator.Kfac, IHVPCalculator.Ekfac):
             return ihvp_calculator.value(self.model, self.train_set)
 
         extractor_layer = self._resolve_extractor_layer()

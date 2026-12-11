@@ -47,6 +47,20 @@ replaying the dataset. With damping set to zero, `singular_block_policy` control
 whether unresolved directions are projected to zero (`"zero"`) or raise (`"raise"`).
 K-FAC is available for first-order scoring.
 
+## EK-FAC
+
+Select `ihvp_calculator="ekfac"` or use `EkfacIHVPFactory`. EK-FAC fits the same
+Kronecker eigenbasis and then replays a re-iterable dataset to estimate the
+mean squared per-example gradient in that basis. Repeated calls and positions
+contribute to each example before squaring. `n_ekfac_samples` optionally limits
+this pass to a prefix. Raw activation and derivative covariance matrices are
+released after constructing the inverse.
+
+The default is `damping_mode="scalar"` with `damping=1e-4`. With
+`damping_mode="relative"`, the default is `0.1` times the mean corrected
+eigenvalue of each block. A zero-curvature block under relative damping follows
+`singular_block_policy`.
+
 ## Notebooks
 
 - [**Getting started**](https://drive.google.com/file/d/145Gi4gCYTKlRVJjsty5cPkdMGNJoNDws/view?usp=share_link)

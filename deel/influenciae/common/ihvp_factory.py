@@ -16,6 +16,7 @@ from .inverse_hessian_vector_product import (
     InverseHessianVectorProduct,
     ExactIHVP,
     ConjugateGradientDescentIHVP,
+    EkfacIHVP,
     LissaIHVP,
     KfacIHVP,
 )
@@ -57,6 +58,16 @@ class KfacIHVPFactory(InverseHessianVectorProductFactory):
 
     def build(self, model_influence: InfluenceModel, dataset: DatasetLike) -> KfacIHVP:
         return KfacIHVP(model_influence, dataset, **self._options)
+
+
+class EkfacIHVPFactory(InverseHessianVectorProductFactory):
+    """Store configuration for fitting an EK-FAC inverse on a model and dataset."""
+
+    def __init__(self, damping: Optional[float] = None, **options):
+        self._options = {"damping": damping, **options}
+
+    def build(self, model_influence: InfluenceModel, dataset: DatasetLike) -> EkfacIHVP:
+        return EkfacIHVP(model_influence, dataset, **self._options)
 
 
 class ExactIHVPFactory(InverseHessianVectorProductFactory):

@@ -15,7 +15,8 @@ from typing import Callable, List, Optional, Tuple, Union
 
 from .backend import BaseBackend
 from ._kfac_layout import LayerParameterMap
-from .kfac_factors import _KroneckerBlockOperator, _safe_inverse_eigenvalues, _without_autocast, fit_kfac_factors
+from .kfac_factors import _KroneckerBlockOperator, _safe_inverse_eigenvalues, _without_autocast
+from .kfac_factors import fit_kfac_factors, fit_ekfac_factors
 from .model_wrappers import BaseInfluenceModel, InfluenceModel
 
 from ..types import DatasetLike, Model, Tensor, WeightVariable
@@ -894,6 +895,62 @@ class KfacIHVP(InverseHessianVectorProduct):
         raise NotImplementedError("K-FAC does not provide Hessian-vector products.")
 
 
+class EkfacIHVP(InverseHessianVectorProduct):
+    """EK-FAC inverse with an empirical per-example spectrum correction.
+
+    Scalar damping defaults to 1e-4. Relative damping defaults to 0.1 times
+    each block's mean corrected eigenvalue.
+    """
+
+    def __init__(
+        self,
+        model: BaseInfluenceModel,
+        train_dataset: DatasetLike,
+        damping: Optional[float] = None,
+        target_layers: Optional[List[int]] = None,
+        n_ekfac_samples: Optional[int] = None,
+        module_partition_size: Optional[int] = None,
+        offload_activations_to_cpu: bool = False,
+        layer_collection: str = "top_level",
+        damping_mode: str = "scalar",
+        singular_block_policy: str = "zero",
+    ):
+        defaults = {"scalar": 1e-4, "relative": 0.1}
+        if damping_mode not in defaults:
+            raise ValueError("damping_mode must be either 'scalar' or 'relative'.")
+        self.damping = defaults[damping_mode] if damping is None else damping
+        _validate_kronecker_damping(self.damping, singular_block_policy)
+        super().__init__(model, None)
+        self.train_set = train_dataset
+        self.damping_mode = damping_mode
+        self.layer_map = LayerParameterMap(model, target_layers, layer_collection)
+        self.factors = fit_ekfac_factors(
+            model, train_dataset, self.layer_map, n_ekfac_samples, module_partition_size, offload_activations_to_cpu,
+        )
+        self.cardinality = self.factors.n_batches
+        inverse = {}
+        corrected = self.factors.Lambda_corrected
+        assert corrected is not None
+        with _without_autocast(model):
+            for info in self.layer_map.layers_info:
+                idx = info.layer_idx
+                spectrum = corrected[idx]
+                block_damping = (self.damping * self.backend.reduce_mean(spectrum)
+                                 if damping_mode == "relative" else self.damping)
+                inverse[idx] = _safe_inverse_eigenvalues(
+                    spectrum, block_damping, max(info.n_out, info.n_in_eff), singular_block_policy, self.backend,
+                )
+        self._operator = _KroneckerBlockOperator(model, self.factors, inverse)
+        self.factors.A.clear()
+        self.factors.G.clear()
+
+    def _compute_ihvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
+        return _kronecker_batch(self._operator, self.model, group_batch, use_gradient)
+
+    def _compute_hvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
+        raise NotImplementedError("EK-FAC does not provide Hessian-vector products.")
+
+
 class IHVPCalculator(Enum):
     """
     Inverse Hessian Vector Product Calculator interface.
@@ -902,6 +959,7 @@ class IHVPCalculator(Enum):
     Cgd = ConjugateGradientDescentIHVP
     Lissa = LissaIHVP
     Kfac = KfacIHVP
+    Ekfac = EkfacIHVP
 
     @staticmethod
     def from_string(ihvp_calculator: str) -> 'IHVPCalculator':
