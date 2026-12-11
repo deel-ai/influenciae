@@ -1770,6 +1770,8 @@ def test_ekfac_correction_prefix_can_skip_a_fitted_layer_pytorch():
     np.testing.assert_allclose(kfac_unused.factors.G[branch_idx].numpy(), [[0.0]], atol=1e-12)
     branch_only = torch.tensor([[0.0, 1.0]], dtype=torch.float64)
     np.testing.assert_allclose(kfac_unused.precondition_gradient(branch_only).numpy(), [[0.0], [4.0]])
+    kfac_unused_undamped = KfacIHVP(inf_model, neg_loader, damping=0.0, singular_block_policy="zero")
+    np.testing.assert_allclose(kfac_unused_undamped.precondition_gradient(branch_only).numpy(), [[0.0], [0.0]])
     with pytest.raises(ValueError, match="Singular curvature block"):
         KfacIHVP(inf_model, neg_loader, damping=0.0, singular_block_policy="raise")
 
@@ -1988,3 +1990,40 @@ def test_pytorch_checkpoint_roundtrip_preserves_unused_zero_block(tmp_path):
         atol=0.0,
     )
     np.testing.assert_allclose(loaded_kfac.precondition_gradient(branch_probe).detach().numpy(), [[0.0], [4.0]])
+
+
+@pytest.mark.parametrize("ihvp_cls, curvature", [(KfacIHVP, 32.0), (EkfacIHVP, 64.0)])
+def test_pytorch_rejects_uncaptured_parameter_use(ihvp_cls, curvature):
+    class RepeatedLinear(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+            nn.init.ones_(self.fc.weight)
+
+        def forward(self, x):
+            return self.fc(x) + self.fc(x)
+
+    class FunctionalOnly(RepeatedLinear):
+        def forward(self, x):
+            return nn.functional.linear(x, self.fc.weight)
+
+    class MixedLinear(RepeatedLinear):
+        def forward(self, x):
+            return self.fc(x) + nn.functional.linear(x, self.fc.weight)
+
+    class FunctionalInput(RepeatedLinear):
+        def forward(self, x):
+            return self.fc(nn.functional.linear(x, self.fc.weight))
+
+    x = torch.ones((1, 1), dtype=torch.float64)
+    batches = [(x, torch.zeros_like(x))]
+    loss = nn.MSELoss(reduction="none")
+    repeated = InfluenceModel(RepeatedLinear(), start_layer=0, last_layer=-1, loss_function=loss)
+    ihvp = ihvp_cls(repeated, batches, damping=0.25)
+    # Each call gives delta=4: K-FAC sums 4² + 4²; EK-FAC squares (4+4).
+    np.testing.assert_allclose(ihvp.precondition_gradient(x).numpy(), [[1.0 / (curvature + 0.25)]])
+
+    for model in (FunctionalOnly(), MixedLinear(), FunctionalInput()):
+        influence_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss)
+        with pytest.raises(RuntimeError, match="fc.*outside a captured module invocation"):
+            ihvp_cls(influence_model, batches, damping=0.25)

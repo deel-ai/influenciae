@@ -197,6 +197,36 @@ def _check_forward_capture_coverage(
         )
 
 
+def _check_pytorch_parameter_paths(
+    loss: Any,
+    invocation_inputs: Dict[Any, Any],
+    watched_parameters: Dict[int, "LayerInfo"],
+) -> None:
+    """Reject loss paths to watched parameters outside captured affine calls."""
+    pending = [loss.grad_fn if loss.grad_fn is not None else loss]
+    visited = set()
+    while pending:
+        node = pending.pop()
+        if node is None or node in visited:
+            continue
+        visited.add(node)
+
+        if node in invocation_inputs:
+            # Skip the affine operation's parameter edges, but keep following
+            # its input: it can depend on other calls or bypass a hook itself.
+            pending.append(invocation_inputs[node])
+            continue
+
+        info = watched_parameters.get(id(getattr(node, "variable", node)))
+        if info is not None:
+            raise RuntimeError(
+                f"Watched layer '{info.layer_name}' (index {info.layer_idx}) "
+                "contributed to the loss outside a captured module invocation "
+                "(for example via direct functional use of its weight)."
+            )
+        pending.extend(parent for parent, _ in getattr(node, "next_functions", ()))
+
+
 def _extract_true_fisher_loss_config_pytorch(loss_function: LossFunction) -> Dict[str, Any]:
     """Validate a PyTorch loss for ``fisher_type='true'`` and return its canonical config."""
     from torch import nn  # pylint: disable=import-outside-toplevel
@@ -1748,10 +1778,16 @@ class KroneckerFactors:
         backend = self.backend
         model = self.model
         captured: List[Tuple[int, Any, Any]] = []
+        invocation_inputs: Dict[Any, Any] = {}
+        watched_parameters: Dict[int, LayerInfo] = {}
         handles = []
 
         for info in layer_infos:
             idx = info.layer_idx
+            weight, bias = backend.get_layer_weight_and_bias(info.layer)
+            watched_parameters[id(weight)] = info
+            if info.has_bias:
+                watched_parameters[id(bias)] = info
 
             def _fwd_hook(layer, inp, out, _idx=idx):
                 _ = layer
@@ -1762,6 +1798,8 @@ class KroneckerFactors:
                 out_tensor = out[0] if isinstance(out, tuple) else out
                 captured.append((_idx, a_detached, out_tensor))
                 if isinstance(out_tensor, torch.Tensor) and out_tensor.requires_grad:
+                    if out_tensor.grad_fn is not None:
+                        invocation_inputs[out_tensor.grad_fn] = a.grad_fn if a.grad_fn is not None else a
                     cloned = out_tensor.clone()
                     if isinstance(out, tuple):
                         return (cloned, *out[1:])
@@ -1797,14 +1835,12 @@ class KroneckerFactors:
                         tracked_positions.append(pos)
                         tracked_outputs.append(out_tensor)
 
-                if tracked_outputs and isinstance(total_loss, torch.Tensor) and total_loss.requires_grad:
-                    grads_tuple = torch.autograd.grad(
-                        total_loss,
-                        tracked_outputs,
-                        allow_unused=True,
-                    )
-                    for pos, grad_val in zip(tracked_positions, grads_tuple):
-                        grads_by_pos[pos] = grad_val
+                if isinstance(total_loss, torch.Tensor) and total_loss.requires_grad:
+                    if watched_parameters:
+                        _check_pytorch_parameter_paths(total_loss, invocation_inputs, watched_parameters)
+                    if tracked_outputs:
+                        grads_tuple = torch.autograd.grad(total_loss, tracked_outputs, allow_unused=True)
+                        grads_by_pos.update(zip(tracked_positions, grads_tuple))
 
             paired: Dict[int, List[Tuple[Any, Any]]] = {}
             for pos, (idx, a_detached, out_tensor) in enumerate(captured):
@@ -1822,6 +1858,7 @@ class KroneckerFactors:
             for module, was_training in training_states:
                 module.train(was_training)
             captured.clear()
+            invocation_inputs.clear()
             tracked_outputs.clear()
             grads_by_pos.clear()
 

@@ -52,6 +52,9 @@ Iterative methods (`ConjugateGradientDescentIHVP`, `LissaIHVP`) keep the train-s
     the uncaptured layer(s) during the full-data K-FAC pass.
   - *PyTorch grad mode:* Fitting works inside `torch.no_grad()` and restores the caller's grad
     mode. Fitting inside `torch.inference_mode()` raises `RuntimeError`.
+  - *PyTorch capture:* Route watched parameters through their modules on all loss paths.
+    Direct functional use (for example `F.linear(x, layer.weight)`) raises `RuntimeError` even
+    if the module is also called in the same forward pass.
   - *Activation masks & per-output weights:* 2-D `(B, T)` activation masks assume aligned
     `(B, T, D)` sequence layers and are not applied to `Conv2d` spatial positions unless spatial
     dimensions match `(B, H', W')`. Under `fisher_type="true"`, NLL residuals/terms are scaled by
