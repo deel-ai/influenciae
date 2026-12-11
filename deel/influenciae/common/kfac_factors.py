@@ -1161,11 +1161,18 @@ class KroneckerFactors:
             raise ValueError("fisher_type must be either 'empirical' or 'true'.")
         if module_partition_size is not None and module_partition_size <= 0:
             raise ValueError("module_partition_size must be a strictly positive integer or None.")
-
         for info in layer_map.layers_info:
             validate_layer_capture_support(info, backend)
         if fisher_type == "true":
             _extract_true_fisher_loss_config(model.loss_function, backend)
+        if backend.framework.value == "pytorch":
+            import torch  # pylint: disable=import-outside-toplevel
+
+            if torch.is_inference_mode_enabled():
+                raise RuntimeError(
+                    "K-FAC/EK-FAC curvature fitting cannot run inside torch.inference_mode(); "
+                    "exit inference_mode before fitting factors."
+                )
 
         self._init_common_attributes(
             model=model,
@@ -1771,32 +1778,33 @@ class KroneckerFactors:
         grads_by_pos: Dict[int, Any] = {}
 
         try:
-            predictions = pt_model(model_inp)
-            if self.fisher_type == "true":
-                total_loss = self._compute_true_fisher_loss_pytorch(
-                    predictions, y_true, sample_weight, model.loss_function
-                )
-            else:
-                loss = model.loss_function(predictions, y_true)
-                if sample_weight is not None:
-                    w = cast(Any, backend).broadcast_sample_weight(loss, sample_weight)
-                    loss = loss * w
-                loss_ps: Any = backend.ensure_per_sample_loss(loss)
-                total_loss = loss_ps.sum()
+            with torch.enable_grad():
+                predictions = pt_model(model_inp)
+                if self.fisher_type == "true":
+                    total_loss = self._compute_true_fisher_loss_pytorch(
+                        predictions, y_true, sample_weight, model.loss_function
+                    )
+                else:
+                    loss = model.loss_function(predictions, y_true)
+                    if sample_weight is not None:
+                        w = cast(Any, backend).broadcast_sample_weight(loss, sample_weight)
+                        loss = loss * w
+                    loss_ps: Any = backend.ensure_per_sample_loss(loss)
+                    total_loss = loss_ps.sum()
 
-            for pos, (_, _, out_tensor) in enumerate(captured):
-                if isinstance(out_tensor, torch.Tensor) and out_tensor.requires_grad:
-                    tracked_positions.append(pos)
-                    tracked_outputs.append(out_tensor)
+                for pos, (_, _, out_tensor) in enumerate(captured):
+                    if isinstance(out_tensor, torch.Tensor) and out_tensor.requires_grad:
+                        tracked_positions.append(pos)
+                        tracked_outputs.append(out_tensor)
 
-            if tracked_outputs and isinstance(total_loss, torch.Tensor) and total_loss.requires_grad:
-                grads_tuple = torch.autograd.grad(
-                    total_loss,
-                    tracked_outputs,
-                    allow_unused=True,
-                )
-                for pos, grad_val in zip(tracked_positions, grads_tuple):
-                    grads_by_pos[pos] = grad_val
+                if tracked_outputs and isinstance(total_loss, torch.Tensor) and total_loss.requires_grad:
+                    grads_tuple = torch.autograd.grad(
+                        total_loss,
+                        tracked_outputs,
+                        allow_unused=True,
+                    )
+                    for pos, grad_val in zip(tracked_positions, grads_tuple):
+                        grads_by_pos[pos] = grad_val
 
             paired: Dict[int, List[Tuple[Any, Any]]] = {}
             for pos, (idx, a_detached, out_tensor) in enumerate(captured):

@@ -50,6 +50,8 @@ Iterative methods (`ConjugateGradientDescentIHVP`, `LissaIHVP`) keep the train-s
   - *Eager Keras execution:* Run Keras models eagerly when fitting K-FAC/EK-FAC factors; a
     pre-traced `@tf.function` that bypasses `layer.call` hooks raises `RuntimeError` naming
     the uncaptured layer(s) during the full-data K-FAC pass.
+  - *PyTorch grad mode:* Fitting works inside `torch.no_grad()` and restores the caller's grad
+    mode. Fitting inside `torch.inference_mode()` raises `RuntimeError`.
   - *Activation masks & per-output weights:* 2-D `(B, T)` activation masks assume aligned
     `(B, T, D)` sequence layers and are not applied to `Conv2d` spatial positions unless spatial
     dimensions match `(B, H', W')`. Under `fisher_type="true"`, NLL residuals/terms are scaled by

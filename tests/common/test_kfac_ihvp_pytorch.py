@@ -1916,6 +1916,48 @@ def test_ekfac_unequal_block_scales_scalar_and_relative_damping_pytorch():
             )
 
 
+def test_pytorch_capture_no_grad_and_inference_mode():
+    """Verify no_grad recovery and inference_mode rejection."""
+    class DirectLinearModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+            with torch.no_grad():
+                self.fc.weight.fill_(1.0)
+
+        def forward(self, x):
+            return self.fc(x)
+
+    x = torch.tensor([[1.0]], dtype=torch.float64)
+    y = torch.tensor([[0.0]], dtype=torch.float64)
+    loader = [(x, y)]
+    probe = torch.tensor([[1.0]], dtype=torch.float64)
+    expected = np.array([[1.0 / (2.0 ** 2 + 0.25)]], dtype=np.float64)
+
+    direct = DirectLinearModel()
+    sentinel = torch.tensor([[7.0]], dtype=torch.float64)
+    direct.fc.weight.grad = sentinel.clone()
+    direct_inf = InfluenceModel(direct, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+
+    # Inside torch.no_grad(): both estimators must match the exact reference and restore caller state
+    with torch.no_grad():
+        kfac_ng = KfacIHVP(direct_inf, loader, damping=0.25)
+        assert not torch.is_grad_enabled()
+        ekfac_ng = EkfacIHVP(direct_inf, loader, damping=0.25)
+        assert not torch.is_grad_enabled()
+    assert torch.equal(direct.fc.weight.grad, sentinel)
+    assert direct.training is True
+    np.testing.assert_allclose(kfac_ng.precondition_gradient(probe).detach().numpy(), expected, rtol=1e-10)
+    np.testing.assert_allclose(ekfac_ng.precondition_gradient(probe).detach().numpy(), expected, rtol=1e-10)
+
+    # Inside torch.inference_mode(): fail clearly before fitting
+    with torch.inference_mode():
+        with pytest.raises(RuntimeError, match="inference_mode"):
+            KfacIHVP(direct_inf, loader, damping=0.25)
+        with pytest.raises(RuntimeError, match="inference_mode"):
+            EkfacIHVP(direct_inf, loader, damping=0.25)
+
+
 def test_pytorch_checkpoint_roundtrip_preserves_unused_zero_block(tmp_path):
     """Checkpoint round-trip preserves genuinely unused zero blocks."""
     class UnusedBranchModel(nn.Module):
