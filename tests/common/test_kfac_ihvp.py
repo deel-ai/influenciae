@@ -1376,14 +1376,14 @@ def test_ekfac_relative_damping_and_singular_block_tf():
 
 
 def test_checkpoint_schema_v1_rejected_tf(tmp_path):
-    """Pre-fix schema v1 and v2 checkpoints must be rejected instead of silently reused."""
+    """Pre-fix schema v1-v3 checkpoints must be rejected; overwrite_factors=True writes v4."""
     import json
 
     model = _make_simple_mlp(seed=99)
     ds = _make_dataset(n_samples=8, n_features=4, n_outputs=2, seed=99, batch_size=4)
     inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
 
-    for old_version in (1, 2):
+    for old_version in (1, 2, 3):
         ckpt_dir = tmp_path / f"old_v{old_version}_ckpt"
         ckpt_dir.mkdir()
         (ckpt_dir / "metadata.json").write_text(
@@ -1392,6 +1392,18 @@ def test_checkpoint_schema_v1_rejected_tf(tmp_path):
         )
         with pytest.raises(ValueError, match="schema version"):
             KfacIHVP(inf_model, ds, factors_path=str(ckpt_dir))
+        with pytest.raises(ValueError, match="schema version"):
+            EkfacIHVP(inf_model, ds, factors_path=str(ckpt_dir))
+
+    v3_dir = tmp_path / "old_v3_ckpt"
+    fresh = EkfacIHVP(inf_model, ds, damping=0.1, factors_path=str(v3_dir), overwrite_factors=True)
+    reloaded = EkfacIHVP(inf_model, ds, damping=0.1, factors_path=str(v3_dir))
+    v = tf.ones((1, inf_model.nb_params), dtype=inf_model.weights[0].dtype)
+    np.testing.assert_allclose(
+        fresh.precondition_gradient(v).numpy(),
+        reloaded.precondition_gradient(v).numpy(),
+        atol=0.0,
+    )
 
 
 # ---------------------------------------------------------------------------

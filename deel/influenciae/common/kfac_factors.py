@@ -59,7 +59,7 @@ from .backend import BaseBackend
 from .model_wrappers import BaseInfluenceModel
 
 
-_FACTOR_CHECKPOINT_SCHEMA_VERSION = 3
+_FACTOR_CHECKPOINT_SCHEMA_VERSION = 4
 _FACTOR_CHECKPOINT_METADATA_FILE = "metadata.json"
 
 

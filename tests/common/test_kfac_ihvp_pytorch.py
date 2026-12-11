@@ -1239,14 +1239,14 @@ def test_ekfac_relative_damping_and_singular_block_pytorch():
 
 
 def test_checkpoint_schema_v1_rejected_pytorch(tmp_path):
-    """Pre-fix schema v1 and v2 checkpoints must be rejected instead of silently reused."""
+    """Pre-fix schema v1-v3 checkpoints must be rejected; overwrite_factors=True writes v4."""
     import json
 
     model = _make_simple_mlp(seed=99)
     loader = _make_dataset(n_samples=8, n_features=4, n_outputs=2, seed=99, batch_size=4)
     inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
 
-    for old_version in (1, 2):
+    for old_version in (1, 2, 3):
         ckpt_dir = tmp_path / f"old_v{old_version}_ckpt"
         ckpt_dir.mkdir()
         (ckpt_dir / "metadata.json").write_text(
@@ -1255,6 +1255,19 @@ def test_checkpoint_schema_v1_rejected_pytorch(tmp_path):
         )
         with pytest.raises(ValueError, match="schema version"):
             KfacIHVP(inf_model, loader, factors_path=str(ckpt_dir))
+        with pytest.raises(ValueError, match="schema version"):
+            EkfacIHVP(inf_model, loader, factors_path=str(ckpt_dir))
+
+    # overwrite_factors=True replaces a stale v3 checkpoint with v4 and reloads cleanly
+    v3_dir = tmp_path / "old_v3_ckpt"
+    fresh = EkfacIHVP(inf_model, loader, damping=0.1, factors_path=str(v3_dir), overwrite_factors=True)
+    reloaded = EkfacIHVP(inf_model, loader, damping=0.1, factors_path=str(v3_dir))
+    v = torch.ones((1, inf_model.nb_params), dtype=next(model.parameters()).dtype)
+    np.testing.assert_allclose(
+        fresh.precondition_gradient(v).detach().numpy(),
+        reloaded.precondition_gradient(v).detach().numpy(),
+        atol=0.0,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1901,3 +1914,35 @@ def test_ekfac_unequal_block_scales_scalar_and_relative_damping_pytorch():
                 rtol=1e-10,
                 atol=1e-10,
             )
+
+
+def test_pytorch_checkpoint_roundtrip_preserves_unused_zero_block(tmp_path):
+    """Checkpoint round-trip preserves genuinely unused zero blocks."""
+    class UnusedBranchModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.base = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+            self.branch = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+            with torch.no_grad():
+                self.base.weight.fill_(1.0)
+                self.branch.weight.fill_(1.0)
+
+        def forward(self, inp):
+            out = self.base(inp)
+            if float(inp[0, 0]) > 0.0:
+                out = out + self.branch(inp)
+            return out
+
+    unused_model = UnusedBranchModel()
+    unused_inf = InfluenceModel(unused_model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    neg_loader = [(torch.tensor([[-1.0]], dtype=torch.float64), torch.tensor([[0.0]], dtype=torch.float64))]
+    ckpt_dir = tmp_path / "unused_v4"
+    fresh_kfac = KfacIHVP(unused_inf, neg_loader, damping=0.25, factors_path=str(ckpt_dir))
+    loaded_kfac = KfacIHVP(unused_inf, neg_loader, damping=0.25, factors_path=str(ckpt_dir))
+    branch_probe = torch.tensor([[0.0, 1.0]], dtype=torch.float64)
+    np.testing.assert_allclose(
+        fresh_kfac.precondition_gradient(branch_probe).detach().numpy(),
+        loaded_kfac.precondition_gradient(branch_probe).detach().numpy(),
+        atol=0.0,
+    )
+    np.testing.assert_allclose(loaded_kfac.precondition_gradient(branch_probe).detach().numpy(), [[0.0], [4.0]])
