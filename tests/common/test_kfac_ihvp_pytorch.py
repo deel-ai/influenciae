@@ -1548,6 +1548,75 @@ def test_masked_curvature_and_public_scoring_oracle_pytorch():
         KfacIHVP(flat_inf, rev_loader, damping=damping)
 
 
+def test_zero_active_weight_block_and_small_eig_stability_pytorch(tmp_path):
+    """All-masked blocks must materialize zero curvature (scalar damping=0.25 -> IHVP=4) and handle relative damping."""
+    from deel.influenciae.common.inverse_hessian_vector_product import _safe_inverse_eigenvalues
+
+    layer = nn.Linear(2, 2, bias=True, dtype=torch.float64)
+    model = nn.Sequential(layer)
+    loss_fn = nn.MSELoss(reduction="none")
+    x = torch.randn(4, 2, dtype=torch.float64)
+    y = torch.randn(4, 2, dtype=torch.float64)
+    sw_zero = torch.zeros(4, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y, sw_zero), batch_size=2, shuffle=False)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    v = torch.eye(inf_model.nb_params, dtype=torch.float64)
+
+    for offload_mode in ("none", "disk"):
+        offload_dir = str(tmp_path / f"zero_{offload_mode}") if offload_mode == "disk" else None
+        kfac = KfacIHVP(
+            inf_model,
+            loader,
+            damping=0.25,
+            data_partition_size=1,
+            accumulator_offload_mode=offload_mode,
+            accumulator_offload_dir=offload_dir,
+        )
+        assert 0 in kfac.factors.A and 0 in kfac.factors.G
+        np.testing.assert_allclose(kfac.factors.A[0].numpy(), np.zeros((3, 3)), atol=1e-12)
+        np.testing.assert_allclose(kfac.factors.G[0].numpy(), np.zeros((2, 2)), atol=1e-12)
+        np.testing.assert_allclose(kfac.precondition_gradient(v).numpy(), 4.0 * np.eye(inf_model.nb_params), atol=1e-12)
+
+        ekfac_scalar = EkfacIHVP(
+            inf_model,
+            loader,
+            damping=0.25,
+            damping_mode="scalar",
+            data_partition_size=1,
+            accumulator_offload_mode=offload_mode,
+            accumulator_offload_dir=offload_dir,
+        )
+        assert 0 in ekfac_scalar.factors.Lambda_corrected
+        np.testing.assert_allclose(ekfac_scalar.factors.Lambda_corrected[0].numpy(), np.zeros(6), atol=1e-12)
+        np.testing.assert_allclose(
+            ekfac_scalar.precondition_gradient(v).numpy(),
+            4.0 * np.eye(inf_model.nb_params),
+            atol=1e-12,
+        )
+
+    ekfac_rel_zero = EkfacIHVP(inf_model, loader, damping_mode="relative", singular_block_policy="zero")
+    np.testing.assert_allclose(
+        ekfac_rel_zero.precondition_gradient(v).numpy(),
+        np.zeros((inf_model.nb_params, inf_model.nb_params)),
+        atol=1e-12,
+    )
+
+    with pytest.raises(ValueError, match="Singular curvature block"):
+        EkfacIHVP(inf_model, loader, damping_mode="relative", singular_block_policy="raise")
+
+    # Tiny numerical noise eigenvalue with damping=0 must not explode
+    noisy = torch.tensor([1.0, 1e-18], dtype=torch.float64)
+    inv_zero = _safe_inverse_eigenvalues(
+        noisy, inf_model.backend, layer_idx=0, singular_block_policy="zero", damping_is_zero=True
+    ).numpy()
+    np.testing.assert_allclose(inv_zero, np.array([1.0, 0.0]), atol=1e-12)
+    with pytest.raises(ValueError, match="Singular curvature block"):
+        _safe_inverse_eigenvalues(
+            noisy, inf_model.backend, layer_idx=0, singular_block_policy="raise", damping_is_zero=True
+        )
+
+
 def test_per_output_2d_weights_and_conv2d_mask_guard_pytorch():
     """2-D per-output weights must raise on true Fisher / use active indicator on empirical; 2-D mask skips Conv2d."""
     torch.manual_seed(205)
@@ -1837,3 +1906,38 @@ def test_pytorch_capture_hygiene_grads_eval_hooks_and_retention():
         return total
 
     assert _factor_nbytes(ek_small) == _factor_nbytes(ek_large)
+
+
+def test_ekfac_unequal_block_scales_scalar_and_relative_damping_pytorch():
+    """Verify both scalar and relative damping against dense solves on 50x / 0.05x block scales."""
+    torch.manual_seed(250)
+    l1 = nn.Linear(3, 2, bias=False, dtype=torch.float64)
+    l2 = nn.Linear(2, 2, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        l1.weight.mul_(50.0)
+        l2.weight.mul_(0.05)
+    model = nn.Sequential(l1, l2)
+    x = torch.randn(10, 3, dtype=torch.float64)
+    y = torch.randn(10, 2, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y), batch_size=5, shuffle=False)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    v = torch.randn(2, inf_model.nb_params, dtype=torch.float64)
+
+    for damping_mode, damping_val in (("scalar", 0.25), ("relative", 0.1)):
+        ek = EkfacIHVP(inf_model, loader, damping=damping_val, damping_mode=damping_mode)
+        out = ek.precondition_gradient(v).detach().numpy()
+        for info in ek.layer_map.layers_info:
+            idx = info.layer_idx
+            lam = ek.factors.Lambda_corrected[idx].numpy()
+            expected_lam_l = damping_val if damping_mode == "scalar" else damping_val * np.mean(lam)
+            q_a = ek.factors.Q_A[idx].numpy()
+            q_g = ek.factors.Q_G[idx].numpy()
+            Q_kron = np.kron(q_g, q_a)
+            block = Q_kron @ np.diag(lam + expected_lam_l) @ Q_kron.T
+            v_slice = v[:, info.weight_flat_start:info.weight_flat_end].numpy().T
+            np.testing.assert_allclose(
+                out[info.weight_flat_start:info.weight_flat_end],
+                np.linalg.solve(block, v_slice),
+                rtol=1e-10,
+                atol=1e-10,
+            )

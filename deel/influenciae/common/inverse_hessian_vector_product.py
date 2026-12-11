@@ -12,6 +12,8 @@ from enum import Enum
 from argparse import ArgumentError
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
+import numpy as np
+
 from .backend import BaseBackend
 from .model_wrappers import BaseInfluenceModel, InfluenceModel
 from .kfac_factors import (
@@ -897,19 +899,32 @@ def _safe_inverse_eigenvalues(
     backend: BaseBackend,
     layer_idx: int,
     singular_block_policy: str = "zero",
+    damping_is_zero: bool = False,
 ) -> Any:
     """Invert non-negative damped eigenvalues with explicit singular-block handling."""
-    zeros = backend.zeros_like(lam_damped)
-    positive_mask = lam_damped > zeros
+    dtype = backend.get_dtype(lam_damped)
+    tol_val = 0.0
+    if damping_is_zero:
+        lam_np = np.asarray(backend.to_numpy(lam_damped))
+        if lam_np.size > 0:
+            max_val = float(np.max(lam_np))
+            if max_val > 0.0 and np.issubdtype(lam_np.dtype, np.floating):
+                eps = float(getattr(np.finfo(lam_np.dtype), "eps"))
+                tol_val = max_val * eps * float(lam_np.size)
+
+    tol_t = backend.to_device(
+        backend.constant(tol_val, dtype=dtype),
+        reference=lam_damped,
+    )
+    positive_mask = lam_damped > tol_t
     if singular_block_policy == "raise":
-        has_singular = bool(backend.to_numpy(backend.reduce_any(lam_damped <= zeros)))
+        has_singular = bool(backend.to_numpy(backend.reduce_any(lam_damped <= tol_t)))
         if has_singular:
             raise ValueError(
                 f"Singular curvature block encountered for layer {layer_idx}: "
                 "one or more damped eigenvalues are <= 0. Use positive scalar damping "
                 "or singular_block_policy='zero'."
             )
-    dtype = backend.get_dtype(lam_damped)
     mask_f = backend.cast(positive_mask, dtype)
     ones = backend.ones_like(lam_damped)
     safe_denom = mask_f * lam_damped + (ones - mask_f)
@@ -1218,6 +1233,7 @@ class KfacIHVP(_KroneckerIHVPBase):
                     self.backend,
                     layer_idx=idx,
                     singular_block_policy=self.singular_block_policy,
+                    damping_is_zero=(self.damping == 0.0),
                 )
 
                 self.Q_A[idx] = q_a
@@ -1411,11 +1427,13 @@ class EkfacIHVP(_KroneckerIHVPBase):
 
                 self.layer_damping[idx] = layer_lam
                 lam_damped = lam_corr + layer_lam
+                layer_lam_is_zero = float(np.asarray(self.backend.to_numpy(layer_lam))) <= 0.0
                 inv_eigs = _safe_inverse_eigenvalues(
                     lam_damped,
                     self.backend,
                     layer_idx=idx,
                     singular_block_policy=self.singular_block_policy,
+                    damping_is_zero=layer_lam_is_zero,
                 )
                 self._build_inv_eig_views(idx, inv_eigs, info.n_out, info.n_in_eff)
 

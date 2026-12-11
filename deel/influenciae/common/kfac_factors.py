@@ -2302,14 +2302,17 @@ class KroneckerFactors:
                             continue
 
                         n_examples = merged_examples.get(idx, 0)
+                        if n_examples <= 0:
+                            continue
                         a_weight_total = float(
                             np.asarray(merged_tensors["a_weights"][idx]).reshape(-1)[0]
                         ) if idx in merged_tensors["a_weights"] else float(n_examples)
-                        if n_examples <= 0 or a_weight_total <= 0.0:
-                            continue
-
-                        a_factor = merged_tensors["a_sums"][idx] / a_weight_total
-                        g_factor = merged_tensors["g_sums"][idx] / float(n_examples)
+                        if a_weight_total <= 0.0:
+                            a_factor = np.zeros_like(merged_tensors["a_sums"][idx])
+                            g_factor = np.zeros_like(merged_tensors["g_sums"][idx])
+                        else:
+                            a_factor = merged_tensors["a_sums"][idx] / a_weight_total
+                            g_factor = merged_tensors["g_sums"][idx] / float(n_examples)
 
                         a_tensor = backend.to_device(backend.convert_to_tensor(a_factor), reference=device_reference)
                         g_tensor = backend.to_device(backend.convert_to_tensor(g_factor), reference=device_reference)
@@ -2323,12 +2326,15 @@ class KroneckerFactors:
                             continue
 
                         n_examples = n_examples_per_layer.get(idx, 0)
-                        a_weight_total = a_weights_per_layer.get(idx, 0.0)
-                        if n_examples <= 0 or a_weight_total <= 0.0:
+                        if n_examples <= 0:
                             continue
-
-                        self.A[idx] = self._symmetrize_matrix(a_sums[idx] / a_weight_total)
-                        self.G[idx] = self._symmetrize_matrix(g_sums[idx] / float(n_examples))
+                        a_weight_total = a_weights_per_layer.get(idx, 0.0)
+                        if a_weight_total <= 0.0:
+                            self.A[idx] = backend.zeros_like(a_sums[idx])
+                            self.G[idx] = backend.zeros_like(g_sums[idx])
+                        else:
+                            self.A[idx] = self._symmetrize_matrix(a_sums[idx] / a_weight_total)
+                            self.G[idx] = self._symmetrize_matrix(g_sums[idx] / float(n_examples))
         finally:
             cleanup_partition_dir(partition_dir, keep_artifacts=self.keep_accumulator_offload_artifacts)
 
