@@ -2027,3 +2027,61 @@ def test_pytorch_rejects_uncaptured_parameter_use(ihvp_cls, curvature):
         influence_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss)
         with pytest.raises(RuntimeError, match="fc.*outside a captured module invocation"):
             ihvp_cls(influence_model, batches, damping=0.25)
+
+
+def test_pytorch_factor_dataset_passes(tmp_path):
+    """Only fresh fits that replay the data require a re-iterable source."""
+    from deel.influenciae.common.pytorch_lazy_dataset import to_lazy_dataset
+
+    model = nn.Sequential(nn.Linear(1, 1, bias=False, dtype=torch.float64))
+    nn.init.ones_(model[0].weight)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    x = torch.tensor([[1.0]], dtype=torch.float64)
+    y = torch.tensor([[0.0]], dtype=torch.float64)
+
+    passes = 0
+
+    class UnsizedBatches(torch.utils.data.IterableDataset):
+        def __iter__(self):
+            nonlocal passes
+            passes += 1
+            yield x, y
+
+    unsized_loader = DataLoader(UnsizedBatches(), batch_size=None)
+    kfac = KfacIHVP(inf_model, iter([(x, y)]), damping=0.25, module_partition_size=1)
+    expected = [[1.0 / (4.0 + 0.25)]]
+    np.testing.assert_allclose(kfac.precondition_gradient(x).numpy(), expected)
+    assert kfac.cardinality == 1
+
+    consumed = 0
+
+    def _gen():
+        nonlocal consumed
+        consumed += 1
+        yield (x, y)
+
+    for one_shot in (_gen(), to_lazy_dataset(_gen())):
+        with pytest.raises(TypeError, match="re-iterable"):
+            EkfacIHVP(inf_model, one_shot, damping=0.25)
+    two_layers = nn.Sequential(nn.Linear(1, 1), nn.Linear(1, 1))
+    partitioned_model = InfluenceModel(two_layers, start_layer=0, last_layer=-1, loss_function=inf_model.loss_function)
+    with pytest.raises(TypeError, match="re-iterable"):
+        KfacIHVP(partitioned_model, _gen(), damping=0.25, module_partition_size=1)
+    assert consumed == 0
+
+    class UnusedDataset:
+        def __len__(self):
+            raise AssertionError("checkpoint load inspected dataset length")
+
+        def __iter__(self):
+            raise AssertionError("checkpoint load iterated over training data")
+
+    for ihvp_cls, fit_passes in ((KfacIHVP, 1), (EkfacIHVP, 2)):
+        passes = 0
+        path = str(tmp_path / ihvp_cls.__name__)
+        fitted = ihvp_cls(inf_model, unsized_loader, damping=0.25, factors_path=path)
+        assert fitted.cardinality == 1
+        assert passes == fit_passes
+        loaded = ihvp_cls(inf_model, UnusedDataset(), damping=0.25, factors_path=path)
+        np.testing.assert_allclose(fitted.precondition_gradient(x).numpy(), expected)
+        np.testing.assert_allclose(loaded.precondition_gradient(x).numpy(), expected)

@@ -943,6 +943,12 @@ class _KroneckerIHVPBase(InverseHessianVectorProduct):
     _inv_eigs_by_layer: Dict[int, Any]
     _inv_eigs_tf_by_layer: Dict[int, Any]
 
+    def __init__(self, model: BaseInfluenceModel, train_dataset: DatasetLike):
+        # Fitting counts batches during its first pass; a checkpoint load does not use the data.
+        super().__init__(model, None)
+        self.train_set = train_dataset
+        self.cardinality = -1
+
     def _build_inv_eig_views(self, layer_idx: int, inv_eigs: Any, n_out: int, n_in_eff: int) -> None:
         """Cache framework-native 2-D inverse eigenvalue views for fast layer solves."""
         self._inv_eigs_by_layer[layer_idx] = self.backend.reshape(inv_eigs, (n_out, n_in_eff))
@@ -1182,6 +1188,7 @@ class KfacIHVP(_KroneckerIHVPBase):
                 module_partition_size=module_partition_size,
                 offload_activations_to_cpu=offload_activations_to_cpu,
             )
+            self.cardinality = self.factors.n_batches
             if checkpoint_path is not None:
                 self.factors.save_to_dir(checkpoint_path)
 
@@ -1356,6 +1363,7 @@ class EkfacIHVP(_KroneckerIHVPBase):
                 module_partition_size=module_partition_size,
                 offload_activations_to_cpu=offload_activations_to_cpu,
             )
+            self.cardinality = self.factors.n_batches
             if checkpoint_path is not None:
                 self.factors.save_to_dir(checkpoint_path)
 

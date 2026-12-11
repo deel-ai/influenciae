@@ -21,14 +21,11 @@ def _safe_len(dataset: DatasetLike) -> Optional[int]:
 
 
 def _is_iterator(dataset: DatasetLike) -> bool:
-    """Check whether an object is a one-pass iterator."""
+    """Check for a one-pass iterator without starting dataset iteration."""
     if bool(getattr(dataset, "_is_one_pass_iterator", False)) and getattr(dataset, "_materialized", None) is None:
         return True
 
-    try:
-        return iter(dataset) is dataset
-    except TypeError:
-        return False
+    return isinstance(dataset, Iterator)
 
 
 def ensure_reiterable(

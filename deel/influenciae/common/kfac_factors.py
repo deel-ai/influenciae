@@ -41,6 +41,7 @@ Computational contract
   factor accumulation, eigendecomposition, and diagonal correction execute
   outside autograd.
 """
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 import json
@@ -70,6 +71,18 @@ def _no_grad_context(backend: BaseBackend) -> Any:
 
         return torch.no_grad()
     return nullcontext()
+
+
+def _require_reiterable(dataset: DatasetLike, backend: BaseBackend, method: str) -> None:
+    """Reject known one-shot inputs before a fit that needs to replay the data."""
+    if backend.framework.value == "pytorch":
+        from .pytorch_lazy_dataset import _is_iterator  # pylint: disable=import-outside-toplevel
+
+        one_shot = _is_iterator(dataset)
+    else:
+        one_shot = isinstance(dataset, Iterator)
+    if one_shot:
+        raise TypeError(f"{method} fitting requires a re-iterable train_dataset.")
 
 
 def _detach_tensor(backend: BaseBackend, tensor: Any) -> Any:
@@ -1212,7 +1225,7 @@ class KroneckerFactors:
             module_partition_size=module_partition_size,
             offload_activations_to_cpu=offload_activations_to_cpu,
         )
-        self._compute_factors(train_dataset)
+        self.n_batches = self._compute_factors(train_dataset)
 
     def _init_common_attributes(
         self,
@@ -2165,17 +2178,24 @@ class KroneckerFactors:
     # Factor computation
     # ------------------------------------------------------------------
 
-    def _compute_factors(self, train_dataset: DatasetLike) -> None:
-        """Estimate A and G from *train_dataset*."""
-        for layer_partition in self._iter_layer_partitions():
-            self._compute_factors_for_layer_partition(train_dataset, layer_partition)
+    def _compute_factors(self, train_dataset: DatasetLike) -> int:
+        """Estimate A and G, counting batches in the first pass."""
+        partitions = self._iter_layer_partitions()
+        if len(partitions) > 1:
+            _require_reiterable(train_dataset, self.backend, "Partitioned K-FAC")
+        n_batches = 0
+        for partition_idx, layer_partition in enumerate(partitions):
+            partition_batches = self._compute_factors_for_layer_partition(train_dataset, layer_partition)
+            if partition_idx == 0:
+                n_batches = partition_batches
+        return n_batches
 
     def _compute_factors_for_layer_partition(
         self,
         train_dataset: DatasetLike,
         layer_infos: List[LayerInfo],
-    ) -> None:
-        """Estimate A and G for a specific partition of layers."""
+    ) -> int:
+        """Estimate A and G for a specific partition of layers and count its batches."""
         backend = self.backend
         model = self.model
         device_reference = self._get_device_reference_tensor()
@@ -2279,7 +2299,7 @@ class KroneckerFactors:
 
         with _no_grad_context(backend):
             if total_examples <= 0:
-                return
+                return total_batches
             for info in layer_infos:
                 idx = info.layer_idx
                 if idx not in a_sums:
@@ -2304,6 +2324,7 @@ class KroneckerFactors:
                 else:
                     self.A[idx] = self._symmetrize_matrix(a_sums[idx] / a_weight_total)
                     self.G[idx] = self._symmetrize_matrix(g_sums[idx] / float(total_examples))
+        return total_batches
 
 
 # ---------------------------------------------------------------------------
@@ -2335,6 +2356,7 @@ class EKFACFactors(KroneckerFactors):
     ):
         if n_ekfac_samples is not None and n_ekfac_samples <= 0:
             raise ValueError("n_ekfac_samples must be a strictly positive integer or None.")
+        _require_reiterable(train_dataset, backend, "EK-FAC")
         super().__init__(
             model,
             train_dataset,

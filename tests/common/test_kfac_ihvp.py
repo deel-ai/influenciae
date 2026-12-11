@@ -2015,6 +2015,31 @@ def test_ekfac_correction_prefix_can_skip_a_fitted_layer_tf():
     np.testing.assert_allclose(kfac_shared.factors.A[0].numpy(), [[2.5]], atol=1e-12)
 
 
+def test_tf_factor_dataset_passes():
+    model = Sequential([Input(shape=(2,), dtype=tf.float32), Dense(1, use_bias=False, dtype=tf.float32)])
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+    ds = tf.data.Dataset.from_tensors((tf.ones((2, 2), dtype=tf.float32), tf.zeros((2, 1), dtype=tf.float32)))
+
+    fitted = KfacIHVP(inf_model, iter(ds), damping=0.25)
+    baseline = KfacIHVP(inf_model, ds, damping=0.25)
+    assert fitted.cardinality == 1
+    probe = tf.eye(inf_model.nb_params)
+    np.testing.assert_allclose(fitted.precondition_gradient(probe).numpy(), baseline.precondition_gradient(probe).numpy())
+
+    consumed = 0
+
+    def _gen():
+        nonlocal consumed
+        consumed += 1
+        yield (tf.ones((2, 2), dtype=tf.float32), tf.zeros((2, 1), dtype=tf.float32))
+
+    with pytest.raises(TypeError, match="re-iterable"):
+        EkfacIHVP(inf_model, iter(ds), damping=0.25)
+    with pytest.raises(TypeError, match="re-iterable"):
+        EkfacIHVP(inf_model, _gen(), damping=0.25)
+    assert consumed == 0
+
+
 def test_ekfac_unequal_block_scales_scalar_and_relative_damping_tf():
     """Verify both scalar and relative damping against dense solves on 50x / 0.05x block scales."""
     tf.random.set_seed(290)
