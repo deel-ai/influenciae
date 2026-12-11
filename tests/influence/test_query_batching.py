@@ -776,3 +776,48 @@ def test_grouped_score_backing_disk_retry_after_failure_tf(tmp_path):
     temp_dirs = list(tmp_path.iterdir())
     assert len(temp_dirs) == 1
     assert len(list(temp_dirs[0].glob("*.npz"))) == 2
+
+
+def test_svd_lowrank_input_dtype_spy_tf(monkeypatch):
+    """backend.svd_lowrank must receive query_gradient_svd_dtype while scores return to float32."""
+    # Global low-rank compression (ExactIHVP)
+    calc_exact, train_ds, test_ds = _make_calc(normalize=False)
+    global_input_dtypes = []
+    orig_global_svd = calc_exact._backend.svd_lowrank
+
+    def spy_global_svd(matrix, rank):
+        global_input_dtypes.append(matrix.dtype)
+        return orig_global_svd(matrix, rank)
+
+    monkeypatch.setattr(calc_exact._backend, "svd_lowrank", spy_global_svd)
+    cfg_global = QueryBatchingConfig(query_gradient_low_rank=2, query_gradient_svd_dtype=tf.float64)
+    global_score_dtypes = []
+    for _qb, scores_ds in calc_exact.estimate_influence_values_query_batched(test_ds, train_ds, cfg_global):
+        for _tb, scores in scores_ds:
+            global_score_dtypes.append(scores.dtype)
+
+    assert len(global_input_dtypes) == 2
+    assert all(dtype == tf.float64 for dtype in global_input_dtypes)
+    assert len(global_score_dtypes) > 0
+    assert all(dtype == tf.float32 for dtype in global_score_dtypes)
+
+    # Per-module low-rank compression (EkfacIHVP)
+    calc_ek, train_ds_f, test_ds_f = _make_factorized_calc(EkfacIHVP, normalize=False)
+    module_input_dtypes = []
+    orig_module_svd = calc_ek._backend.svd_lowrank
+
+    def spy_module_svd(matrix, rank):
+        module_input_dtypes.append(matrix.dtype)
+        return orig_module_svd(matrix, rank)
+
+    monkeypatch.setattr(calc_ek._backend, "svd_lowrank", spy_module_svd)
+    cfg_mod = QueryBatchingConfig(query_gradient_low_rank=2, query_gradient_svd_dtype=tf.float64)
+    module_score_dtypes = []
+    for _qb, scores_ds in calc_ek.estimate_influence_values_query_batched(test_ds_f, train_ds_f, cfg_mod):
+        for _tb, scores in scores_ds:
+            module_score_dtypes.append(scores.dtype)
+
+    assert len(module_input_dtypes) == 6 * 2  # 6 query samples * 2 layers
+    assert all(dtype == tf.float64 for dtype in module_input_dtypes)
+    assert len(module_score_dtypes) > 0
+    assert all(dtype == tf.float32 for dtype in module_score_dtypes)

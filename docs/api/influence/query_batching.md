@@ -75,16 +75,19 @@ Iterative methods (`ConjugateGradientDescentIHVP`, `LissaIHVP`) keep the train-s
 
 ## Streaming vs nested storage contract
 
-| API | Output shape | Peak training-score RAM | Shuffled `train_set` |
+| API | Output shape | Peak training-score storage | Shuffled `train_set` |
 | --- | --- | --- | --- |
-| `stream_influence_values_query_batched()` | `(query_batches, train_batch, group_scores)` | **O(1) training batch** | Always aligned |
-| `top_k(..., preconditioning_mode=QUERY)` | `(query_batch, values, samples)` | **O(group\_size × k)** | Always aligned |
-| `estimate_influence_values_in_batches(..., QUERY)` with `accumulation=1` | `(query_batch, scores_ds)` | **O(1) training batch** (lazy stream) | Aligned per iteration |
-| `estimate_influence_values_in_batches(..., QUERY)` with `accumulation>1`, `nested_score_storage="memory"` | `(query_batch, scores_ds)` | **O(N\_train)** per group (single scan) | Aligned across group views |
-| `estimate_influence_values_in_batches(..., QUERY)` with `accumulation>1`, `nested_score_storage="disk"` | `(query_batch, scores_ds)` | **O(1) training batch** (temp `.npz` files) | Aligned across group views |
+| `stream_influence_values_query_batched()` | `(query_batches, train_batch, group_scores)` | **O(1) training batch** (RAM) | Always aligned |
+| `top_k(..., preconditioning_mode=QUERY)` | `(query_batch, values, samples)` | **O(group\_size × k)** (RAM) | Always aligned |
+| `estimate_influence_values_in_batches(..., QUERY)` with `accumulation=1` | `(query_batch, scores_ds)` | **O(1) training batch** per view (outer query groups materialized) | Aligned per iteration |
+| `estimate_influence_values_in_batches(..., QUERY)` with `accumulation>1`, `nested_score_storage="memory"` | `(query_batch, scores_ds)` | **O(n\_groups × N\_train)** backing entries in RAM | Aligned across group views |
+| `estimate_influence_values_in_batches(..., QUERY)` with `accumulation>1`, `nested_score_storage="disk"` | `(query_batch, scores_ds)` | **O(1) training batch** RAM; **O(n\_groups × N\_train)** temp `.npz` entries on disk | Aligned across group views |
 
-For large corpora, prefer `stream_influence_values_query_batched()` or `top_k()`, or set
-`nested_score_storage="disk"` when using the nested API with `query_gradient_accumulation_steps > 1`.
+The legacy nested API (`estimate_influence_values_in_batches(..., QUERY)`) materializes outer query
+groups up front and, when `query_gradient_accumulation_steps > 1`, retains
+`O(n_groups * N_train)` backing entries across groups (in RAM for `"memory"` or in temporary `.npz`
+files for `"disk"`). Strictly bounded-memory callers should use
+`stream_influence_values_query_batched()` or `top_k()`.
 
 ## Basic usage
 
@@ -129,7 +132,9 @@ scores = calculator.estimate_influence_values_in_batches(
 - `query_gradient_accumulation_steps`: number of query batches merged into one query group before
   scanning `train_set`.
 - `query_gradient_low_rank`: optional SVD rank used to compress preconditioned query gradients
-  (per-module for `KfacIHVP`/`EkfacIHVP`, global for `ExactIHVP`).
+  (per-module for `KfacIHVP`/`EkfacIHVP`, global for `ExactIHVP`). Note that global low-rank
+  compression (`ExactIHVP`) falls back to dense concatenation when
+  `query_gradient_accumulation_steps > 1`.
 - `query_gradient_svd_dtype`: optional factorization dtype (e.g. `torch.float64` / `tf.float64`);
   compressed factors are cast back to the scoring dtype before contraction.
 - `score_data_partitions`: splits each training batch into contiguous row chunks during scoring
@@ -153,12 +158,12 @@ MLP with 1,584 params):
 | Biased 3-layer MLP | Train-side cached | 0.243 s | 3 | 1.00 |
 | Biased 3-layer MLP | Dense query stream | 0.185 s | 1 | 1.00 (`max_err=3.0e-4`) |
 | Biased 3-layer MLP | Per-layer low-rank (`r=8, mp=1`) | 0.543 s | 1 | 0.98 (`rel_err=2.8e-2`) |
-| Biased 3-layer MLP | Per-layer low-rank (`r=8, mp=2`) | 0.608 s | 1 | 0.99 (`rel_err=2.9e-2`) |
+| Biased 3-layer MLP | Per-layer low-rank (`r=8, mp=2`) | 0.608 s | 1 scan (2 grad passes) | 0.99 (`rel_err=2.9e-2`) |
 | Sequence MLP (`T=8`) | EK-FAC setup | 0.201 s | — | — |
 | Sequence MLP (`T=8`) | Train-side cached | 0.183 s | 3 | 1.00 |
 | Sequence MLP (`T=8`) | Dense query stream | 0.120 s | 1 | 1.00 (`max_err=4.6e-5`) |
 | Sequence MLP (`T=8`) | Per-layer low-rank (`r=8, mp=1`) | 0.278 s | 1 | 0.94 (`rel_err=6.2e-2`) |
-| Sequence MLP (`T=8`) | Per-layer low-rank (`r=8, mp=2`) | 0.314 s | 1 | 0.94 (`rel_err=6.2e-2`) |
+| Sequence MLP (`T=8`) | Per-layer low-rank (`r=8, mp=2`) | 0.314 s | 1 scan (2 grad passes) | 0.94 (`rel_err=6.2e-2`) |
 
 **Separate runtime savings from memory savings:**
 

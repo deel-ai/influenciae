@@ -741,3 +741,64 @@ def test_grouped_score_backing_disk_retry_after_failure_pytorch(tmp_path):
     temp_dirs = list(tmp_path.iterdir())
     assert len(temp_dirs) == 1
     assert len(list(temp_dirs[0].glob("*.npz"))) == 2
+
+
+def test_svd_lowrank_input_dtype_spy_pytorch(monkeypatch):
+    """backend.svd_lowrank must receive query_gradient_svd_dtype while scores return to float32."""
+    # Global low-rank compression (ExactIHVP)
+    calc_exact, train_loader, test_loader = _make_calc(normalize=False)
+    global_input_dtypes = []
+    orig_global_svd = calc_exact._backend.svd_lowrank
+
+    def spy_global_svd(matrix, rank):
+        global_input_dtypes.append(matrix.dtype)
+        return orig_global_svd(matrix, rank)
+
+    monkeypatch.setattr(calc_exact._backend, "svd_lowrank", spy_global_svd)
+    cfg_global = QueryBatchingConfig(query_gradient_low_rank=2, query_gradient_svd_dtype=torch.float64)
+    global_score_dtypes = []
+    for _qb, scores_ds in calc_exact.estimate_influence_values_query_batched(test_loader, train_loader, cfg_global):
+        for _tb, scores in scores_ds:
+            global_score_dtypes.append(scores.dtype)
+
+    assert len(global_input_dtypes) == 2
+    assert all(dtype == torch.float64 for dtype in global_input_dtypes)
+    assert len(global_score_dtypes) > 0
+    assert all(dtype == torch.float32 for dtype in global_score_dtypes)
+
+    # Per-module low-rank compression (EkfacIHVP across 2 watched layers)
+    set_seed(0)
+    model_f = nn.Sequential(nn.Linear(4, 3, bias=False), nn.Linear(3, 2, bias=False))
+    loss_fn_f = nn.MSELoss(reduction="none")
+    inf_model_f = InfluenceModel(model_f, start_layer=0, last_layer=-1, loss_function=loss_fn_f)
+    gen_f = torch.Generator().manual_seed(4)
+    train_loader_f = DataLoader(
+        TensorDataset(torch.randn(24, 4, generator=gen_f), torch.randn(24, 2, generator=gen_f)),
+        batch_size=6,
+        shuffle=False,
+    )
+    test_loader_f = DataLoader(
+        TensorDataset(torch.randn(6, 4, generator=gen_f), torch.randn(6, 2, generator=gen_f)),
+        batch_size=3,
+        shuffle=False,
+    )
+    ihvp_ek = EkfacIHVP(inf_model_f, train_loader_f, damping=1e-3)
+    calc_ek = FirstOrderInfluenceCalculator(inf_model_f, train_loader_f, ihvp_ek, normalize=False)
+    module_input_dtypes = []
+    orig_module_svd = calc_ek._backend.svd_lowrank
+
+    def spy_module_svd(matrix, rank):
+        module_input_dtypes.append(matrix.dtype)
+        return orig_module_svd(matrix, rank)
+
+    monkeypatch.setattr(calc_ek._backend, "svd_lowrank", spy_module_svd)
+    cfg_mod = QueryBatchingConfig(query_gradient_low_rank=2, query_gradient_svd_dtype=torch.float64)
+    module_score_dtypes = []
+    for _qb, scores_ds in calc_ek.estimate_influence_values_query_batched(test_loader_f, train_loader_f, cfg_mod):
+        for _tb, scores in scores_ds:
+            module_score_dtypes.append(scores.dtype)
+
+    assert len(module_input_dtypes) == 6 * 2  # 6 query samples * 2 layers
+    assert all(dtype == torch.float64 for dtype in module_input_dtypes)
+    assert len(module_score_dtypes) > 0
+    assert all(dtype == torch.float32 for dtype in module_score_dtypes)
