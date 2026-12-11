@@ -30,6 +30,23 @@ PyTorch Jacobians align sample weights from the leading batch axis. Scalar,
 per-example, and shared leading-singleton weights are supported. Weights must
 broadcast into the unreduced loss shape without expanding it.
 
+## K-FAC
+
+Select `ihvp_calculator="kfac"` or pass `KfacIHVPFactory(damping=...)` to
+approximate curvature with an empirical Fisher block for each watched
+`Dense`/`Linear` and standard `Conv2D`/`Conv2d` layer. Other watched parameters
+contribute zero. Grouped and depthwise convolutions, Conv1d, and recurrent layers
+are outside this approximation. Keras convolutions must use channels-last data.
+
+Use eager Keras calls for fitting and evaluation mode for stateful models during
+scoring. Fitting uses evaluation behavior and restores the caller's model state.
+The fit accepts float32 and float64. `target_layers` selects indices in
+`layer_collection="top_level"` (default) or `"recursive"` traversal.
+`module_partition_size` bounds capture to a subset of layers at the cost of
+replaying the dataset. With damping set to zero, `singular_block_policy` controls
+whether unresolved directions are projected to zero (`"zero"`) or raise (`"raise"`).
+K-FAC is available for first-order scoring.
+
 ## Notebooks
 
 - [**Getting started**](https://drive.google.com/file/d/145Gi4gCYTKlRVJjsty5cPkdMGNJoNDws/view?usp=share_link)

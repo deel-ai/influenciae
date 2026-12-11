@@ -16,7 +16,8 @@ from .inverse_hessian_vector_product import (
     InverseHessianVectorProduct,
     ExactIHVP,
     ConjugateGradientDescentIHVP,
-    LissaIHVP
+    LissaIHVP,
+    KfacIHVP,
 )
 
 from ..types import DatasetLike, Model
@@ -46,6 +47,16 @@ class InverseHessianVectorProductFactory:
             An instance of an InverseHessianVectorProduct class.
         """
         raise NotImplementedError()
+
+
+class KfacIHVPFactory(InverseHessianVectorProductFactory):
+    """Store configuration for fitting a K-FAC inverse on a model and dataset."""
+
+    def __init__(self, **options):
+        self._options = options
+
+    def build(self, model_influence: InfluenceModel, dataset: DatasetLike) -> KfacIHVP:
+        return KfacIHVP(model_influence, dataset, **self._options)
 
 
 class ExactIHVPFactory(InverseHessianVectorProductFactory):
