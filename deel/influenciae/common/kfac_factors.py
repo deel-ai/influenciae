@@ -1428,19 +1428,30 @@ class KroneckerFactors:
         import tensorflow as tf  # pylint: disable=import-outside-toplevel
 
         w = tf.cast(weights, loss_tensor.dtype)
-        while (
-            w.shape.rank is not None
-            and loss_tensor.shape.rank is not None
-            and w.shape.rank > loss_tensor.shape.rank
-            and w.shape[-1] == 1
-        ):
+        loss_shape = tuple(int(d) for d in tf.shape(loss_tensor).numpy())
+        w_shape = tuple(int(d) for d in tf.shape(w).numpy())
+
+        while len(w_shape) > len(loss_shape) and w_shape[-1] == 1:
             w = tf.squeeze(w, axis=-1)
-        while (
-            w.shape.rank is not None
-            and loss_tensor.shape.rank is not None
-            and w.shape.rank < loss_tensor.shape.rank
-        ):
+            w_shape = w_shape[:-1]
+
+        if len(w_shape) > len(loss_shape):
+            raise ValueError(
+                f"sample_weight shape {w_shape} has higher rank than "
+                f"loss shape {loss_shape}."
+            )
+
+        for dim_idx, (w_dim, loss_dim) in enumerate(zip(w_shape, loss_shape)):
+            if w_dim not in (1, loss_dim):
+                raise ValueError(
+                    f"sample_weight shape {w_shape} is incompatible with "
+                    f"loss shape {loss_shape} at dimension {dim_idx}."
+                )
+
+        while len(w_shape) < len(loss_shape):
             w = tf.expand_dims(w, axis=-1)
+            w_shape = (*w_shape, 1)
+
         return w
 
     def _build_position_weights_for_invocation(

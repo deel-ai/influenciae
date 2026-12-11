@@ -2003,7 +2003,9 @@ def test_ekfac_correction_prefix_can_skip_a_fitted_layer_tf():
             branch_only = tf.constant([[0.0, 1.0]], dtype=tf.float64)
             np.testing.assert_allclose(ihvp.precondition_gradient(branch_only).numpy(), [[0.0], [4.0]])
 
-    # Shared (1, T) mask must also broadcast to all examples in TensorFlow activation moments (parity with PyTorch)
+
+def test_tf_true_fisher_sample_weight_broadcast_and_validation_tf():
+    """Shared (1, T) masks broadcast cleanly on TF true Fisher; shapes expanding the loss raise ValueError."""
     dense_seq = Dense(1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)
     seq_model = Sequential([Input(shape=(3, 1), dtype=tf.float64), dense_seq])
     x_seq = tf.constant([[[1.0], [3.0], [5.0]], [[2.0], [4.0], [6.0]]], dtype=tf.float64)
@@ -2013,6 +2015,20 @@ def test_ekfac_correction_prefix_can_skip_a_fitted_layer_tf():
     shared_ds = tf.data.Dataset.from_tensors((x_seq, y_seq, shared_mask))
     kfac_shared = KfacIHVP(seq_inf, shared_ds, damping=0.25, fisher_type="true")
     np.testing.assert_allclose(kfac_shared.factors.A[0].numpy(), [[2.5]], atol=1e-12)
+
+    # Higher-rank weights and enlarged dimensions must be rejected instead of expanding the loss
+    x_2 = tf.ones((2, 2, 1), dtype=tf.float64)
+    y_2 = tf.zeros((2, 2, 1), dtype=tf.float64)
+    seq_2 = Sequential([Input(shape=(2, 1), dtype=tf.float64), Dense(1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)])
+    inf_2 = InfluenceModel(seq_2, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+
+    higher_rank_ds = tf.data.Dataset.from_tensors((x_2, y_2, tf.ones((2, 2, 2, 2), dtype=tf.float64)))
+    with pytest.raises(ValueError, match="higher rank"):
+        KfacIHVP(inf_2, higher_rank_ds, damping=0.25, fisher_type="true")
+
+    enlarged_dim_ds = tf.data.Dataset.from_tensors((x_2, y_2, tf.ones((2, 2, 4), dtype=tf.float64)))
+    with pytest.raises(ValueError, match="incompatible"):
+        KfacIHVP(inf_2, enlarged_dim_ds, damping=0.25, fisher_type="true")
 
 
 def test_tf_factor_dataset_passes():

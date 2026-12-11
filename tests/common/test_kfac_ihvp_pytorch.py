@@ -2085,3 +2085,13 @@ def test_pytorch_factor_dataset_passes(tmp_path):
         loaded = ihvp_cls(inf_model, UnusedDataset(), damping=0.25, factors_path=path)
         np.testing.assert_allclose(fitted.precondition_gradient(x).numpy(), expected)
         np.testing.assert_allclose(loaded.precondition_gradient(x).numpy(), expected)
+
+
+def test_pytorch_true_fisher_rejects_weights_expanding_loss():
+    model = nn.Sequential(nn.Linear(1, 1, bias=False, dtype=torch.float64))
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    x_seq = torch.ones((2, 2, 1), dtype=torch.float64)
+    y_seq = torch.zeros((2, 2, 1), dtype=torch.float64)
+    bad_w = torch.ones((2, 2, 2, 2), dtype=torch.float64)
+    with pytest.raises(ValueError, match="higher rank"):
+        KfacIHVP(inf_model, [(x_seq, y_seq, bad_w)], damping=0.25, fisher_type="true")
