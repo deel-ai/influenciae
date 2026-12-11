@@ -517,3 +517,106 @@ def test_ekfac_correction_sums_shared_calls_before_squaring():
     rotated = np.asarray(fit.factors.Q_G[idx]).T @ np.asarray(direct) @ np.asarray(fit.factors.Q_A[idx])
     np.testing.assert_allclose(fit.factors.Lambda_corrected[idx], (rotated ** 2).mean(axis=0), atol=1e-10)
     assert fit.damping == 0.1
+
+
+@pytest.mark.parametrize("from_logits", [True, False])
+def test_true_fisher_bernoulli(from_logits):
+    tf.random.set_seed(2026)
+    dense = tf.keras.layers.Dense(2, use_bias=False, dtype="float64", kernel_initializer="zeros")
+    layers = [tf.keras.layers.Input((1,), dtype="float64"), dense]
+    if not from_logits:
+        layers.append(tf.keras.layers.Activation("sigmoid", dtype="float64"))
+    core = tf.keras.Sequential(layers)
+    loss = tf.keras.losses.BinaryCrossentropy(from_logits=from_logits, reduction="none")
+    model = BaseInfluenceModel(core, loss_function=loss)
+    x = tf.tile(tf.constant([[1.], [2.]], dtype=tf.float64), (256, 1))
+    y = tf.zeros((512, 2), dtype=tf.float64)
+    weights = tf.tile(tf.constant([1., 3.], dtype=tf.float64), (256,))
+    fit = KfacIHVP(model, [(x, y, weights)], fisher_type="true")
+    idx = fit.layer_map.layers_info[0].layer_idx
+    np.testing.assert_allclose(fit.factors.A[idx], [[3.25]])
+    np.testing.assert_allclose(fit.factors.G[idx], [[0.5, 0.], [0., 0.5]], atol=0.1)
+
+
+def test_true_fisher_categorical_from_probs_and_ignore_class():
+    tf.random.set_seed(2026)
+    dense_prob = tf.keras.layers.Dense(2, use_bias=False, dtype="float64", kernel_initializer="zeros")
+    prob_core = tf.keras.Sequential([
+        tf.keras.layers.Input((1,), dtype="float64"), dense_prob, tf.keras.layers.Softmax(dtype="float64"),
+    ])
+    prob_model = BaseInfluenceModel(
+        prob_core, loss_function=tf.keras.losses.CategoricalCrossentropy(from_logits=False, reduction="none"),
+    )
+    x = tf.tile(tf.constant([[1.], [2.]], dtype=tf.float64), (256, 1))
+    y_oh = tf.tile(tf.constant([[1., 0.]], dtype=tf.float64), (512, 1))
+    weights = tf.tile(tf.constant([1., 3.], dtype=tf.float64), (256,))
+    prob_fit = KfacIHVP(prob_model, [(x, y_oh, weights)], fisher_type="true")
+    idx = prob_fit.layer_map.layers_info[0].layer_idx
+    np.testing.assert_allclose(prob_fit.factors.A[idx], [[3.25]])
+    np.testing.assert_allclose(prob_fit.factors.G[idx], [[0.5, -0.5], [-0.5, 0.5]], atol=1e-6)
+
+    dense_ign = tf.keras.layers.Dense(2, use_bias=False, dtype="float64", kernel_initializer="zeros")
+    ign_core = tf.keras.Sequential([tf.keras.layers.Input((1,), dtype="float64"), dense_ign])
+    ign_model = BaseInfluenceModel(
+        ign_core,
+        loss_function=tf.keras.losses.SparseCategoricalCrossentropy(
+            from_logits=True, ignore_class=-100, reduction="none",
+        ),
+    )
+    x_ign = tf.tile(tf.constant([[1.], [5.]], dtype=tf.float64), (256, 1))
+    y_ign = tf.tile(tf.constant([0, -100], dtype=tf.int32), (256,))
+    ign_fit = KfacIHVP(ign_model, [(x_ign, y_ign)], fisher_type="true")
+    ign_idx = ign_fit.layer_map.layers_info[0].layer_idx
+    np.testing.assert_allclose(ign_fit.factors.A[ign_idx], [[1.0]])
+    np.testing.assert_allclose(ign_fit.factors.G[ign_idx], [[0.125, -0.125], [-0.125, 0.125]], atol=1e-6)
+
+
+def test_true_fisher_rejects_unsupported_options():
+    core = tf.keras.Sequential([tf.keras.layers.Input((2,)), tf.keras.layers.Dense(2)])
+    x = tf.eye(2)
+    y = tf.eye(2)
+
+    for bad_loss in (
+        tf.keras.losses.CategoricalCrossentropy(from_logits=True, label_smoothing=0.1, reduction="none"),
+        tf.keras.losses.BinaryCrossentropy(from_logits=True, label_smoothing=0.1, reduction="none"),
+    ):
+        model = BaseInfluenceModel(core, loss_function=bad_loss)
+        with pytest.raises(ValueError, match="label smoothing"):
+            KfacIHVP(model, [(x, y)], fisher_type="true")
+
+    for unsupported_loss in (
+        tf.keras.losses.MeanAbsoluteError(reduction="none"),
+        tf.keras.losses.BinaryCrossentropy(from_logits=True, axis=0, reduction="none"),
+    ):
+        model = BaseInfluenceModel(core, loss_function=unsupported_loss)
+        with pytest.raises(ValueError, match="does not support"):
+            KfacIHVP(model, [(x, y)], fisher_type="true")
+
+    mse_model = BaseInfluenceModel(core, loss_function=tf.keras.losses.MeanSquaredError(reduction="none"))
+    with pytest.raises(ValueError, match="per-output"):
+        KfacIHVP(mse_model, [(x, y, tf.ones((2, 2)))], fisher_type="true")
+    for bad_weight in (
+        tf.constant([-1., 1.]),
+        tf.constant([float("nan"), 1.]),
+        tf.constant([float("inf"), 1.]),
+    ):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            KfacIHVP(mse_model, [(x, y, bad_weight)], fisher_type="true")
+
+
+@pytest.mark.parametrize("categorical", [True, False])
+def test_true_fisher_covariance(categorical):
+    tf.random.set_seed(2026)
+    dense = tf.keras.layers.Dense(2, use_bias=False, dtype="float64", kernel_initializer="zeros")
+    core = tf.keras.Sequential([tf.keras.layers.Input((1,), dtype="float64"), dense])
+    loss = (tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True, reduction="none")
+            if categorical else tf.keras.losses.MeanSquaredError(reduction="none"))
+    model = BaseInfluenceModel(core, loss_function=loss)
+    x = tf.tile(tf.constant([[1.], [2.]], dtype=tf.float64), (256, 1))
+    y = tf.zeros(512, dtype=tf.int32) if categorical else tf.zeros((512, 2), dtype=x.dtype)
+    weights = tf.tile(tf.constant([1., 3.], dtype=x.dtype), (256,))
+    fit = KfacIHVP(model, [(x, y, weights)], fisher_type="true")
+    idx = fit.layer_map.layers_info[0].layer_idx
+    np.testing.assert_allclose(fit.factors.A[idx], [[3.25]])
+    expected = [[0.5, -0.5], [-0.5, 0.5]] if categorical else [[2., 0.], [0., 2.]]
+    np.testing.assert_allclose(fit.factors.G[idx], expected, atol=0.3)

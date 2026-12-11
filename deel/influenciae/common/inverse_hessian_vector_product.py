@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from argparse import ArgumentError
 from math import isfinite
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Literal, Optional, Tuple, Union
 
 from .backend import BaseBackend
 from ._kfac_layout import LayerParameterMap
@@ -851,7 +851,7 @@ def _kronecker_batch(
 
 
 class KfacIHVP(InverseHessianVectorProduct):
-    """Empirical K-FAC inverse on the model's watched affine parameters.
+    """K-FAC inverse on the model's watched affine parameters.
 
     The selected Dense/Linear and standard Conv2D/Conv2d blocks approximate
     curvature with a Kronecker product. Unmapped parameters produce zeros.
@@ -863,6 +863,7 @@ class KfacIHVP(InverseHessianVectorProduct):
         train_dataset: DatasetLike,
         damping: float = 1e-4,
         target_layers: Optional[List[int]] = None,
+        fisher_type: Literal["empirical", "true"] = "empirical",
         module_partition_size: Optional[int] = None,
         offload_activations_to_cpu: bool = False,
         layer_collection: str = "top_level",
@@ -873,9 +874,10 @@ class KfacIHVP(InverseHessianVectorProduct):
         super().__init__(model, None)
         self.train_set = train_dataset
         self.damping = damping
+        self.fisher_type = fisher_type
         self.layer_map = LayerParameterMap(model, target_layers, layer_collection)
         self.factors = fit_kfac_factors(
-            model, train_dataset, self.layer_map, module_partition_size, offload_activations_to_cpu,
+            model, train_dataset, self.layer_map, module_partition_size, offload_activations_to_cpu, fisher_type,
         )
         self.cardinality = self.factors.n_batches
         with _without_autocast(model):
@@ -896,7 +898,7 @@ class KfacIHVP(InverseHessianVectorProduct):
 
 
 class EkfacIHVP(InverseHessianVectorProduct):
-    """EK-FAC inverse with an empirical per-example spectrum correction.
+    """EK-FAC inverse with a per-example spectrum correction.
 
     Scalar damping defaults to 1e-4. Relative damping defaults to 0.1 times
     each block's mean corrected eigenvalue.
@@ -909,6 +911,7 @@ class EkfacIHVP(InverseHessianVectorProduct):
         damping: Optional[float] = None,
         target_layers: Optional[List[int]] = None,
         n_ekfac_samples: Optional[int] = None,
+        fisher_type: Literal["empirical", "true"] = "empirical",
         module_partition_size: Optional[int] = None,
         offload_activations_to_cpu: bool = False,
         layer_collection: str = "top_level",
@@ -923,9 +926,11 @@ class EkfacIHVP(InverseHessianVectorProduct):
         super().__init__(model, None)
         self.train_set = train_dataset
         self.damping_mode = damping_mode
+        self.fisher_type = fisher_type
         self.layer_map = LayerParameterMap(model, target_layers, layer_collection)
         self.factors = fit_ekfac_factors(
             model, train_dataset, self.layer_map, n_ekfac_samples, module_partition_size, offload_activations_to_cpu,
+            fisher_type,
         )
         self.cardinality = self.factors.n_batches
         inverse = {}

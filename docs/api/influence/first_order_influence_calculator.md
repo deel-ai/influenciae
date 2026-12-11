@@ -61,6 +61,23 @@ The default is `damping_mode="scalar"` with `damping=1e-4`. With
 eigenvalue of each block. A zero-curvature block under relative damping follows
 `singular_block_policy`.
 
+## Fisher estimates and sample weights
+
+The default `fisher_type="empirical"` differentiates the weighted loss on
+observed targets and excludes positions with zero weight from activation
+averages. `fisher_type="true"` draws a target from the predictive distribution
+and differentiates its negative log likelihood. It supports unit-variance
+Gaussian (MSE), categorical cross entropy, and Bernoulli binary cross entropy,
+with logits or probabilities as configured by the loss. Loss options such as
+class weights and label smoothing are unsupported.
+
+The sampled score scales by the square root of the weight, so its second
+moment is linear in the weight. Activation averages also use linear weights in
+this mode. Weights must be finite and non-negative. Both modes use position
+weights for activation statistics only when their axes match the invocation.
+Seed with `torch.manual_seed` or `tf.random.set_seed` for reproducible sampling
+under a fixed dataset and layer partition order.
+
 ## Notebooks
 
 - [**Getting started**](https://drive.google.com/file/d/145Gi4gCYTKlRVJjsty5cPkdMGNJoNDws/view?usp=share_link)
