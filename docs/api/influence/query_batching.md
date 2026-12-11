@@ -53,6 +53,9 @@ Iterative methods (`ConjugateGradientDescentIHVP`, `LissaIHVP`) keep the train-s
   - *Dataset replay:* A one-shot `train_dataset` is accepted for single-pass K-FAC. A fresh
     EK-FAC fit or a K-FAC fit with multiple layer partitions requires a re-iterable dataset.
     Loading factors does not inspect the dataset.
+  - *Parameter precision:* Fresh K-FAC/EK-FAC fits require `float32` or `float64` watched
+    parameters and Keras `compute_dtype`. Unsupported dtypes raise `ValueError`. PyTorch fitting,
+    inverse-spectrum reconstruction, and preconditioning disable ambient autocast.
   - *PyTorch grad mode:* Fitting works inside `torch.no_grad()` and restores the caller's grad
     mode. Fitting inside `torch.inference_mode()` raises `RuntimeError`.
   - *PyTorch capture:* Route watched parameters through their modules on all loss paths.

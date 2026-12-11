@@ -2056,6 +2056,17 @@ def test_tf_factor_dataset_passes():
     assert consumed == 0
 
 
+def test_tf_rejects_low_precision():
+    for bad_dtype in (tf.float16, tf.bfloat16):
+        low_model = Sequential([Input(shape=(2,), dtype=bad_dtype), Dense(1, use_bias=False, dtype=bad_dtype)])
+        low_inf = InfluenceModel(low_model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+        low_ds = tf.data.Dataset.from_tensors((tf.ones((2, 2), dtype=bad_dtype), tf.zeros((2, 1), dtype=bad_dtype)))
+        with pytest.raises(ValueError, match="float32 and float64"):
+            KfacIHVP(low_inf, low_ds, damping=0.25)
+        with pytest.raises(ValueError, match="float32 and float64"):
+            EkfacIHVP(low_inf, low_ds, damping=0.25)
+
+
 def test_ekfac_unequal_block_scales_scalar_and_relative_damping_tf():
     """Verify both scalar and relative damping against dense solves on 50x / 0.05x block scales."""
     tf.random.set_seed(290)

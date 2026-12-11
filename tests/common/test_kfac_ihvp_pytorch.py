@@ -2029,6 +2029,26 @@ def test_pytorch_rejects_uncaptured_parameter_use(ihvp_cls, curvature):
             ihvp_cls(influence_model, batches, damping=0.25)
 
 
+@pytest.mark.parametrize("ihvp_cls", [KfacIHVP, EkfacIHVP])
+def test_pytorch_curvature_fit_ignores_ambient_autocast(ihvp_cls):
+    model = nn.Sequential(nn.Linear(1, 1, bias=False, dtype=torch.float32))
+    nn.init.ones_(model[0].weight)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    x = torch.full((1, 1), 20.0)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        ihvp = ihvp_cls(inf_model, [(x, torch.zeros_like(x))], damping=0.25)
+        precond_in_autocast = ihvp.precondition_gradient(torch.ones_like(x))
+        assert (x @ x).dtype == torch.bfloat16
+
+    assert ihvp.factors.A[0].dtype == ihvp.factors.G[0].dtype == torch.float32
+    assert precond_in_autocast.dtype == torch.float32
+    expected = 1.0 / (800.0 ** 2 + 0.25)
+    np.testing.assert_allclose(precond_in_autocast.numpy(), [[expected]], rtol=1e-6, atol=0.0)
+    np.testing.assert_allclose(
+        ihvp.precondition_gradient(torch.ones_like(x)).numpy(), [[expected]], rtol=1e-6, atol=0.0
+    )
+
+
 def test_pytorch_factor_dataset_passes(tmp_path):
     """Only fresh fits that replay the data require a re-iterable source."""
     from deel.influenciae.common.pytorch_lazy_dataset import to_lazy_dataset
@@ -2085,6 +2105,17 @@ def test_pytorch_factor_dataset_passes(tmp_path):
         loaded = ihvp_cls(inf_model, UnusedDataset(), damping=0.25, factors_path=path)
         np.testing.assert_allclose(fitted.precondition_gradient(x).numpy(), expected)
         np.testing.assert_allclose(loaded.precondition_gradient(x).numpy(), expected)
+
+
+def test_pytorch_rejects_low_precision():
+    for bad_dtype in (torch.float16, torch.bfloat16):
+        low_model = nn.Sequential(nn.Linear(4, 2, bias=False, dtype=bad_dtype))
+        low_inf = InfluenceModel(low_model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+        low_data = [(torch.ones((2, 4), dtype=bad_dtype), torch.zeros((2, 2), dtype=bad_dtype))]
+        with pytest.raises(ValueError, match="float32 and float64"):
+            KfacIHVP(low_inf, low_data, damping=0.25)
+        with pytest.raises(ValueError, match="float32 and float64"):
+            EkfacIHVP(low_inf, low_data, damping=0.25)
 
 
 def test_pytorch_true_fisher_rejects_weights_expanding_loss():

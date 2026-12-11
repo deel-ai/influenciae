@@ -42,7 +42,7 @@ Computational contract
   outside autograd.
 """
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import os
@@ -71,6 +71,27 @@ def _no_grad_context(backend: BaseBackend) -> Any:
 
         return torch.no_grad()
     return nullcontext()
+
+
+@contextmanager
+def _disable_autocast(model: BaseInfluenceModel) -> Iterator[None]:
+    """Keep PyTorch factor fitting, spectral reconstruction, and solves in native precision."""
+    with ExitStack() as stack:
+        if model.backend.framework.value == "pytorch":
+            import torch  # pylint: disable=import-outside-toplevel
+
+            autocast_mode = getattr(getattr(torch, "amp", None), "autocast_mode", None)
+            is_available = getattr(autocast_mode, "is_autocast_available", None)
+            device_types = {"cpu", *(weight.device.type for weight in cast(Any, model.weights))}
+            for device_type in device_types:
+                supported = (
+                    bool(is_available(device_type))
+                    if callable(is_available)
+                    else device_type in ("cpu", "cuda")
+                )
+                if supported:
+                    stack.enter_context(torch.autocast(device_type, enabled=False))
+        yield
 
 
 def _require_reiterable(dataset: DatasetLike, backend: BaseBackend, method: str) -> None:
@@ -654,6 +675,21 @@ def _keras_has_nonlinear_activation(layer: Any) -> bool:
 def validate_layer_capture_support(info: "LayerInfo", backend: BaseBackend) -> None:
     """Validate that a layer's configuration is faithfully supported by K-FAC factor capture."""
     layer = info.layer
+    supported_dtypes = (backend.float32_dtype(), backend.float64_dtype())
+    weight, bias = backend.get_layer_weight_and_bias(layer)
+    weight_dtype = backend.get_dtype(weight)
+    if weight_dtype not in supported_dtypes:
+        raise ValueError(
+            f"Layer '{info.layer_name}' uses unsupported parameter dtype {weight_dtype} for "
+            "K-FAC/EK-FAC; only float32 and float64 parameters are supported."
+        )
+    if info.has_bias and bias is not None:
+        bias_dtype = backend.get_dtype(bias)
+        if bias_dtype not in supported_dtypes:
+            raise ValueError(
+                f"Layer '{info.layer_name}' uses unsupported bias dtype {bias_dtype} for "
+                "K-FAC/EK-FAC; only float32 and float64 parameters are supported."
+            )
     if backend.framework.value == "pytorch":
         if backend.is_conv2d_layer(layer):
             if getattr(layer, "groups", 1) != 1:
@@ -692,6 +728,15 @@ def validate_layer_capture_support(info: "LayerInfo", backend: BaseBackend) -> N
 
     # TensorFlow / Keras validation
     import tensorflow as tf
+
+    compute_dtype = getattr(layer, "compute_dtype", None)
+    if compute_dtype is not None:
+        compute_dtype_name = getattr(compute_dtype, "name", str(compute_dtype))
+        if compute_dtype_name not in ("float32", "float64"):
+            raise ValueError(
+                f"Layer '{info.layer_name}' uses unsupported compute_dtype {compute_dtype!r} for "
+                "K-FAC/EK-FAC; only float32 and float64 are supported."
+            )
 
     if getattr(layer, "lora_enabled", False):
         raise ValueError(
@@ -1225,7 +1270,8 @@ class KroneckerFactors:
             module_partition_size=module_partition_size,
             offload_activations_to_cpu=offload_activations_to_cpu,
         )
-        self.n_batches = self._compute_factors(train_dataset)
+        with _disable_autocast(model):
+            self.n_batches = self._compute_factors(train_dataset)
 
     def _init_common_attributes(
         self,
@@ -2383,7 +2429,7 @@ class EKFACFactors(KroneckerFactors):
         self.Q_G: Dict[int, Tensor] = {}
         self.Lambda_G: Dict[int, Tensor] = {}
 
-        with _no_grad_context(backend):
+        with _disable_autocast(model), _no_grad_context(backend):
             for info in layer_map.layers_info:
                 idx = info.layer_idx
                 if idx not in self.A:
@@ -2400,7 +2446,8 @@ class EKFACFactors(KroneckerFactors):
 
         self.Lambda_corrected: Dict[int, Tensor] = {}
         self.n_ekfac_samples = n_ekfac_samples
-        self._estimate_corrected_eigenvalues(train_dataset, n_ekfac_samples)
+        with _disable_autocast(model):
+            self._estimate_corrected_eigenvalues(train_dataset, n_ekfac_samples)
 
     def save_to_dir(self, path: str) -> None:
         """Serialize computed EK-FAC factors to *path*."""

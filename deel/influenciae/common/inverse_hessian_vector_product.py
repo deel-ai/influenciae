@@ -21,6 +21,7 @@ from .kfac_factors import (
     KroneckerFactors,
     LayerInfo,
     LayerParameterMap,
+    _disable_autocast,
     _no_grad_context,
     assemble_flat_gradients,
     pack_layer_gradient,
@@ -963,7 +964,7 @@ class _KroneckerIHVPBase(InverseHessianVectorProduct):
         """Apply the layer's inverse curvature block directly to a packed layer matrix."""
         backend = self.backend
         idx = info.layer_idx
-        with _no_grad_context(backend):
+        with _disable_autocast(self.model), _no_grad_context(backend):
             q_a = self.Q_A[idx]
             q_g = self.Q_G[idx]
             target_dtype = backend.get_dtype(v_mat)
@@ -1198,7 +1199,7 @@ class KfacIHVP(_KroneckerIHVPBase):
         self.kron_inv_eigs: Dict[int, Any] = {}
         self._inv_eigs_by_layer = {}
         self._inv_eigs_tf_by_layer = {}
-        with _no_grad_context(self.backend):
+        with _disable_autocast(model), _no_grad_context(self.backend):
             for info in self.layer_map.layers_info:
                 idx = info.layer_idx
                 if idx not in self.factors.A:
@@ -1373,7 +1374,7 @@ class EkfacIHVP(_KroneckerIHVPBase):
         self.layer_damping: Dict[int, Any] = {}
         self._inv_eigs_by_layer = {}
         self._inv_eigs_tf_by_layer = {}
-        with _no_grad_context(self.backend):
+        with _disable_autocast(model), _no_grad_context(self.backend):
             for info in self.layer_map.layers_info:
                 idx = info.layer_idx
                 if idx not in self.factors.Q_A or idx not in self.factors.Lambda_corrected:
