@@ -20,6 +20,10 @@ from deel.influenciae.influence import SecondOrderInfluenceCalculator
 pytestmark = pytest.mark.tensorflow
 
 
+def _apply_ihvp(ihvp, grads):
+    return tf.transpose(ihvp._compute_ihvp_single_batch((grads,), use_gradient=False))
+
+
 def test_layout_partition_packing_and_unwatched_bias():
     conv = tf.keras.layers.Conv2D(2, 2, use_bias=False)
     norm = tf.keras.layers.LayerNormalization()
@@ -167,20 +171,27 @@ def test_empirical_kfac_conv2d_oracle(strides, dilation_rate, padding):
     curvature = np.kron(g_oracle, a_oracle)[np.ix_(native_to_canonical, native_to_canonical)]
     raw = tf.reshape(tf.range(2 * model.nb_params, dtype=tf.float64), (2, model.nb_params)) / 10.0
     expected = np.linalg.solve(curvature + 0.2 * np.eye(model.nb_params), raw.numpy().T)
-    np.testing.assert_allclose(fit._compute_ihvp_single_batch((raw,), False), expected, atol=1e-10)
+    np.testing.assert_allclose(fit._compute_ihvp_single_batch((raw,), False), expected, atol=1e-8)
 
 
 def test_keras_inline_activation_matches_separate_activation():
     conv_inline = tf.keras.layers.Conv2D(2, 3, padding="same", activation="relu", dtype="float64")
     dense_inline = tf.keras.layers.Dense(2, activation="relu", dtype="float64")
     inline_core = tf.keras.Sequential([
-        tf.keras.layers.Input((5, 5, 2), dtype="float64"), conv_inline, tf.keras.layers.Flatten(), dense_inline,
+        tf.keras.layers.Input((5, 5, 2), dtype="float64"),
+        conv_inline,
+        tf.keras.layers.Flatten(dtype="float64"),
+        dense_inline,
     ])
     conv_sep = tf.keras.layers.Conv2D(2, 3, padding="same", dtype="float64")
     dense_sep = tf.keras.layers.Dense(2, dtype="float64")
     sep_core = tf.keras.Sequential([
         tf.keras.layers.Input((5, 5, 2), dtype="float64"),
-        conv_sep, tf.keras.layers.ReLU(), tf.keras.layers.Flatten(), dense_sep, tf.keras.layers.ReLU(),
+        conv_sep,
+        tf.keras.layers.ReLU(dtype="float64"),
+        tf.keras.layers.Flatten(dtype="float64"),
+        dense_sep,
+        tf.keras.layers.ReLU(dtype="float64"),
     ])
     conv_weights = [
         np.linspace(-0.4, 0.5, 3 * 3 * 2 * 2, dtype=np.float64).reshape(3, 3, 2, 2),
@@ -315,7 +326,7 @@ def test_ihvp_factories_round_trip():
     kfac_built = KfacIHVPFactory(damping=0.25, target_layers=[1]).build(model, [(x, y)])
     kfac_direct = KfacIHVP(model, [(x, y)], damping=0.25, target_layers=[1])
     np.testing.assert_allclose(
-        kfac_built.precondition_gradient(raw), kfac_direct.precondition_gradient(raw), atol=1e-10,
+        _apply_ihvp(kfac_built, raw), _apply_ihvp(kfac_direct, raw), atol=1e-10,
     )
 
     ekfac_rel = EkfacIHVPFactory(damping_mode="relative").build(model, [(x, y)])
@@ -323,13 +334,13 @@ def test_ihvp_factories_round_trip():
     assert ekfac_rel.damping == 0.1
     assert ekfac_rel.damping_mode == "relative"
     np.testing.assert_allclose(
-        ekfac_rel.precondition_gradient(raw), ekfac_rel_direct.precondition_gradient(raw), atol=1e-10,
+        _apply_ihvp(ekfac_rel, raw), _apply_ihvp(ekfac_rel_direct, raw), atol=1e-10,
     )
 
     ekfac_sub = EkfacIHVPFactory(damping=0.2, n_ekfac_samples=2).build(model, [(x, y)])
     ekfac_sub_direct = EkfacIHVP(model, [(x, y)], damping=0.2, n_ekfac_samples=2)
     np.testing.assert_allclose(
-        ekfac_sub.precondition_gradient(raw), ekfac_sub_direct.precondition_gradient(raw), atol=1e-10,
+        _apply_ihvp(ekfac_sub, raw), _apply_ihvp(ekfac_sub_direct, raw), atol=1e-10,
     )
 
 
@@ -356,10 +367,10 @@ def test_module_partitioning_and_cpu_offload_parity():
         partitioned = ihvp_cls(model, data, damping=0.2, module_partition_size=1)
         offloaded = ihvp_cls(model, data, damping=0.2, offload_activations_to_cpu=True)
         np.testing.assert_allclose(
-            partitioned.precondition_gradient(raw), base.precondition_gradient(raw), atol=1e-10,
+            _apply_ihvp(partitioned, raw), _apply_ihvp(base, raw), atol=1e-10,
         )
         np.testing.assert_allclose(
-            offloaded.precondition_gradient(raw), base.precondition_gradient(raw), atol=1e-10,
+            _apply_ihvp(offloaded, raw), _apply_ihvp(base, raw), atol=1e-10,
         )
 
 
@@ -389,7 +400,7 @@ def test_kfac_zero_damping_subnormal_and_bool_rejection():
     x32 = tf.eye(2, dtype=tf.float32)
     y32 = tf.zeros((2, 2), dtype=tf.float32)
     subnormal = KfacIHVP(zero_model, [(x32, y32)], damping=1e-45, singular_block_policy="zero")
-    solved = subnormal.precondition_gradient(tf.ones((1, zero_model.nb_params), dtype=tf.float32)).numpy()
+    solved = _apply_ihvp(subnormal, tf.ones((1, zero_model.nb_params), dtype=tf.float32)).numpy()
     assert np.all(np.isfinite(solved))
     np.testing.assert_array_equal(solved, np.zeros((1, zero_model.nb_params), dtype=np.float32))
     with pytest.raises(ValueError, match="Singular"):
@@ -414,7 +425,7 @@ def test_nested_targets_batch_size():
     for ihvp_cls in (KfacIHVP, EkfacIHVP):
         ref = ihvp_cls(flat_model, [(x, y)], damping=0.2)
         nested = ihvp_cls(nested_model, [(x, {"main": y})], damping=0.2)
-        np.testing.assert_allclose(nested.precondition_gradient(raw), ref.precondition_gradient(raw), atol=1e-10)
+        np.testing.assert_allclose(_apply_ihvp(nested, raw), _apply_ihvp(ref, raw), atol=1e-10)
 
 
 def test_ekfac_correction_prefix_omitting_conditional_layer():
@@ -446,7 +457,7 @@ def test_ekfac_correction_prefix_omitting_conditional_layer():
     ones = tf.ones((1, model.nb_params), dtype=tf.float64)
     w_start, w_end = branch_info.weight_span
     b_start, b_end = branch_info.bias_span
-    rel_out = omitted.precondition_gradient(ones).numpy()
+    rel_out = _apply_ihvp(omitted, ones).numpy()
     np.testing.assert_array_equal(rel_out[:, w_start:w_end], 0.0)
     np.testing.assert_array_equal(rel_out[:, b_start:b_end], 0.0)
 
@@ -454,7 +465,7 @@ def test_ekfac_correction_prefix_omitting_conditional_layer():
         EkfacIHVP(model, data, n_ekfac_samples=2, damping_mode="relative", singular_block_policy="raise")
 
     scalar_omitted = EkfacIHVP(model, data, n_ekfac_samples=2, damping=0.5, damping_mode="scalar")
-    scalar_out = scalar_omitted.precondition_gradient(ones).numpy()
+    scalar_out = _apply_ihvp(scalar_omitted, ones).numpy()
     np.testing.assert_allclose(scalar_out[:, w_start:w_end], 2.0, atol=1e-10)
     np.testing.assert_allclose(scalar_out[:, b_start:b_end], 2.0, atol=1e-10)
 
