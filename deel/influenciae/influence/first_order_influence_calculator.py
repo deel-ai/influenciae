@@ -786,7 +786,9 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
                         "Per-module query batching requires an IHVP calculator with "
                         "reshape_gradient_per_module()."
                     )
-                module_tensors = self.ihvp_calculator.reshape_gradient_per_module(train_grads)  # type: ignore[union-attr]
+                module_tensors = cast(
+                    Any, self.ihvp_calculator
+                ).reshape_gradient_per_module(train_grads)
                 scored_modules = {
                     layer_idx: module_tensor
                     for layer_idx, module_tensor in module_tensors.items()

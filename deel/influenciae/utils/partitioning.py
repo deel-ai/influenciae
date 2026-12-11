@@ -8,12 +8,14 @@ Utilities shared by factor and score partitioning code.
 import os
 import shutil
 import tempfile
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, cast
 
 import numpy as np
 
-from ..common.backend import BaseBackend
 from ..types import Tensor
+
+if TYPE_CHECKING:
+    from ..common.backend import BaseBackend
 
 
 T = TypeVar("T")
@@ -65,7 +67,7 @@ def cleanup_partition_dir(partition_dir: Optional[str], keep_artifacts: bool) ->
 
 
 def write_tensor_partition_to_disk(
-    backend: BaseBackend,
+    backend: "BaseBackend",
     partition_dir: str,
     partition_idx: int,
     tensors: Dict[str, Dict[int, Tensor]],

@@ -10,7 +10,7 @@ import copy
 import inspect
 import os
 import warnings
-from typing import Any, Dict, List, Tuple, Callable, Optional
+from typing import Any, Dict, List, Tuple, Callable, Optional, cast
 
 import numpy as np
 import torch
@@ -1037,10 +1037,10 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
                 b = b.to(device=a.device)
         return torch.maximum(a, b)
 
-    def pinv(self, matrix: torch.Tensor) -> torch.Tensor:  # pylint: disable=not-callable
+    def pinv(self, matrix: torch.Tensor) -> torch.Tensor:
         """Compute the Moore-Penrose pseudo-inverse of a matrix."""
         try:
-            return torch.linalg.pinv(matrix)
+            return torch.linalg.pinv(matrix)  # pylint: disable=not-callable
         except RuntimeError as exc:
             error_message = str(exc)
             is_cuda_loader_issue = (
@@ -1067,7 +1067,7 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
                 )
                 _PINV_CUDA_FALLBACK_WARNED = True
 
-            pinv_cpu = torch.linalg.pinv(matrix.detach().cpu())
+            pinv_cpu = torch.linalg.pinv(matrix.detach().cpu())  # pylint: disable=not-callable
             return pinv_cpu.to(device=matrix.device, dtype=matrix.dtype)
 
     def cast(self, tensor: Any, dtype: Any) -> Any:
@@ -1465,9 +1465,9 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
             return eig_vals, None
         return eig_vals, eig_vectors
 
-    def eig(self, tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:  # pylint: disable=not-callable
+    def eig(self, tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Compute eigenvalues and eigenvectors of a square matrix."""
-        return torch.linalg.eig(tensor)
+        return torch.linalg.eig(tensor)  # pylint: disable=not-callable
 
     def real(self, tensor: torch.Tensor) -> torch.Tensor:
         """Return the real part of a complex tensor."""
@@ -1479,7 +1479,7 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
 
     def eigh(self, tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Symmetric eigendecomposition using torch.linalg.eigh."""
-        return torch.linalg.eigh(tensor)
+        return torch.linalg.eigh(tensor)  # pylint: disable=not-callable
 
     def kron(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """Kronecker product of two matrices."""
@@ -1499,8 +1499,8 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
 
     def get_layer_weight_and_bias(self, layer: nn.Module) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Return the weight and optional bias of a Linear or Conv2d layer."""
-        weight = layer.weight
-        bias = layer.bias  # None when the layer was created with bias=False
+        weight = cast(torch.Tensor, layer.weight)
+        bias = cast(Optional[torch.Tensor], layer.bias)  # None when the layer was created with bias=False
         return weight, bias
 
     def register_forward_hook(self, layer: nn.Module, hook: Callable) -> torch.utils.hooks.RemovableHandle:
@@ -1543,7 +1543,9 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
             mat = matrix.detach()
             min_dim = min(int(mat.shape[0]), int(mat.shape[1]))
             if rank >= min_dim:
-                u_full, s_full, vh_full = torch.linalg.svd(mat, full_matrices=False)
+                u_full, s_full, vh_full = torch.linalg.svd(  # pylint: disable=not-callable
+                    mat, full_matrices=False
+                )
                 return u_full[:, :rank], s_full[:rank], vh_full[:rank, :]
             u, s, v = torch.svd_lowrank(mat, q=rank)
             # torch.svd_lowrank returns V (not Vh); transpose to get Vh

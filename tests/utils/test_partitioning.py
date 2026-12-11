@@ -7,6 +7,8 @@ Tests for the shared partitioning utilities.
 These tests are backend-agnostic and do not require TensorFlow or PyTorch.
 """
 import os
+import subprocess
+import sys
 import numpy as np
 import pytest
 
@@ -162,3 +164,22 @@ def test_cleanup_partition_dir_keeps_when_flag_set(tmp_path):
 def test_cleanup_partition_dir_none_is_noop():
     # Should not raise
     cleanup_partition_dir(None, keep_artifacts=False)
+
+
+# ---------------------------------------------------------------------------
+# fresh-interpreter import
+# ---------------------------------------------------------------------------
+
+def test_partitioning_fresh_interpreter_import():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from deel.influenciae.utils.partitioning import chunk_items; "
+            "assert chunk_items([1, 2, 3], 2) == [[1, 2], [3]]",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"Fresh interpreter import failed:\n{result.stderr}"
