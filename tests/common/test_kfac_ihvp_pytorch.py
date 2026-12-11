@@ -3,6 +3,8 @@
 # CRIAQ and ANITI - https://www.deel.ai/
 # =====================================================================================
 """Independent PyTorch checks for K-FAC's watched layout and curvature."""
+import json
+
 import pytest
 import numpy as np
 import torch
@@ -607,3 +609,187 @@ def test_true_fisher_covariance(categorical):
     np.testing.assert_allclose(fit.factors.A[0], [[3.25]])
     expected = [[0.5, -0.5], [-0.5, 0.5]] if categorical else [[2., 0.], [0., 2.]]
     np.testing.assert_allclose(fit.factors.G[0], expected, atol=0.3)
+
+
+def test_v4_rejects_stale_versions_and_corrupt_tensors(tmp_path):
+    dense = torch.nn.Linear(2, 2)
+    model = BaseInfluenceModel(dense, loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.eye(2)
+
+    for version in (1, 2, 3):
+        path = tmp_path / f"v{version}"
+        KfacIHVP(model, [(x, x)], factors_path=path)
+        meta_path = path / "metadata.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["schema_version"] = version
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        with pytest.raises(ValueError, match="recompute"):
+            KfacIHVP(model, factors_path=path)
+
+    bad_shape = tmp_path / "bad_shape"
+    KfacIHVP(model, [(x, x)], factors_path=bad_shape)
+    meta_path = bad_shape / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    a_entry = meta["layers"][0]["tensors"]["A"]
+    np.save(bad_shape / a_entry["file"], np.zeros((1, 1), dtype=np.float32), allow_pickle=False)
+    a_entry["shape"] = [1, 1]
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="recompute"):
+        KfacIHVP(model, factors_path=bad_shape)
+
+    bad_dtype = tmp_path / "bad_dtype"
+    KfacIHVP(model, [(x, x)], factors_path=bad_dtype)
+    meta_path = bad_dtype / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    a_entry = meta["layers"][0]["tensors"]["A"]
+    np.save(bad_dtype / a_entry["file"], np.zeros((3, 3), dtype=np.float64), allow_pickle=False)
+    a_entry["dtype"] = "float64"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="recompute"):
+        KfacIHVP(model, factors_path=bad_dtype)
+
+    missing_file = tmp_path / "missing_file"
+    KfacIHVP(model, [(x, x)], factors_path=missing_file)
+    meta = json.loads((missing_file / "metadata.json").read_text(encoding="utf-8"))
+    (missing_file / meta["layers"][0]["tensors"]["G"]["file"]).unlink()
+    with pytest.raises(ValueError, match="recompute"):
+        KfacIHVP(model, factors_path=missing_file)
+
+    corrupt_json = tmp_path / "corrupt_json"
+    KfacIHVP(model, [(x, x)], factors_path=corrupt_json)
+    (corrupt_json / "metadata.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="recompute"):
+        KfacIHVP(model, factors_path=corrupt_json)
+
+
+@pytest.mark.parametrize("ihvp", [KfacIHVP, EkfacIHVP])
+def test_v4_reuses_factors_without_accessing_dataset(ihvp, tmp_path):
+    class Unavailable:
+        def __iter__(self):
+            pytest.fail("checkpoint loading must not iterate the dataset")
+
+        def __len__(self):
+            pytest.fail("checkpoint loading must not inspect cardinality")
+
+    dense = torch.nn.Linear(2, 2, dtype=torch.float64)
+    model = BaseInfluenceModel(dense, loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.eye(2, dtype=torch.float64)
+    data = [(x, x)]
+    path = tmp_path / "curvature"
+    ihvp(model, data, factors_path=path)
+    fresh = ihvp(model, data, damping=0.5)
+    loaded = ihvp(model, Unavailable(), damping=0.5, factors_path=path)
+    raw = torch.arange(6, dtype=x.dtype).reshape(1, 6)
+    torch.testing.assert_close(
+        loaded._compute_ihvp_single_batch((raw,), False), fresh._compute_ihvp_single_batch((raw,), False),
+    )
+    metadata_path = path / "metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["layers"][0].pop("tensors")
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(ValueError, match="recompute"):
+        ihvp(model, factors_path=path)
+
+
+def test_checkpoint_rollback_preserves_prior_checkpoint(tmp_path, monkeypatch):
+    from deel.influenciae.utils import partitioning
+
+    path = tmp_path / "curvature"
+    dense = torch.nn.Linear(1, 1)
+    model = BaseInfluenceModel(dense, loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.ones(2, 1)
+    KfacIHVP(model, [(x, x)], factors_path=path)
+    initial = {file.name: file.read_bytes() for file in path.iterdir()}
+    replace = partitioning.os.replace
+
+    def fail_publish(src, dst):
+        if ".stage-" in src.name:
+            raise OSError("publish failed")
+        replace(src, dst)
+
+    monkeypatch.setattr(partitioning.os, "replace", fail_publish)
+    with pytest.raises(OSError, match="publish failed"):
+        KfacIHVP(model, [(x, x * 2)], factors_path=path, overwrite_factors=True)
+    assert {file.name: file.read_bytes() for file in path.iterdir()} == initial
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    notes = unrelated / "notes.txt"
+    notes.write_text("keep", encoding="utf-8")
+    for overwrite in (False, True):
+        with pytest.raises(ValueError, match="unrelated"):
+            KfacIHVP(model, [(x, x)], factors_path=unrelated, overwrite_factors=overwrite)
+        assert notes.read_text(encoding="utf-8") == "keep"
+
+
+def test_rejects_uncaptured_weight_path_and_restores_state():
+    class DirectUse(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = torch.nn.Linear(2, 2)
+            self.dropout = torch.nn.Dropout()
+            self.dropout.eval()
+
+        def forward(self, inputs):
+            return self.layer(self.dropout(inputs)) + inputs @ self.layer.weight.T
+
+    core = DirectUse()
+    model = BaseInfluenceModel(core, loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.eye(2)
+    with pytest.raises(RuntimeError, match="outside a captured affine"):
+        KfacIHVP(model, [(x, x)])
+    assert core.training and not core.dropout.training
+    assert not core.layer._forward_hooks
+
+
+def test_unused_block_singular_handling():
+    class Conditional(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.used = torch.nn.Linear(2, 2)
+            self.unused = torch.nn.Linear(2, 2)
+
+        def forward(self, inputs):
+            return self.used(inputs)
+
+    model = BaseInfluenceModel(Conditional(), loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.eye(2)
+    fit = KfacIHVP(model, [(x, x)], damping=0.25)
+    grads = torch.ones(1, model.nb_params)
+    torch.testing.assert_close(fit.precondition_gradient(grads)[:, 6:], torch.full((1, 6), 4.))
+    fit = EkfacIHVP(model, [(x, x)], damping_mode="relative")
+    torch.testing.assert_close(fit.precondition_gradient(grads)[:, 6:], torch.zeros((1, 6)))
+    with pytest.raises(ValueError, match="Singular"):
+        EkfacIHVP(model, [(x, x)], damping_mode="relative", singular_block_policy="raise")
+
+
+def test_empirical_sequence_masks():
+    dense = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        dense.weight.fill_(1)
+    model = BaseInfluenceModel(dense, loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.tensor([[[1.], [2.]], [[3.], [4.]]])
+    mask = torch.tensor([[1., 0.], [0., 2.]])
+    fit = KfacIHVP(model, [(x, torch.zeros_like(x), mask)])
+    np.testing.assert_allclose(fit.factors.A[0], [[8.5]])
+    np.testing.assert_allclose(fit.factors.G[0], [[130.]])
+
+
+def test_shared_conv_different_spatial_sizes():
+    class SharedConv(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(1, 2, 1, dtype=torch.float64)
+
+        def forward(self, inputs):
+            main = self.conv(inputs).mean(dim=(2, 3))
+            second = self.conv(inputs[:, :, ::2, ::2]).sum(dim=(2, 3))
+            return main + second
+
+    model = BaseInfluenceModel(SharedConv(), loss_function=torch.nn.MSELoss(reduction="none"))
+    x = torch.arange(24, dtype=torch.float64).reshape(2, 1, 3, 4) / 10
+    y = torch.zeros((2, 2), dtype=x.dtype)
+    fit = EkfacIHVP(model, [(x, y)])
+    info, = fit.layer_map.layers_info
+    direct = pack_layer_gradient(model.batch_jacobian_tensor((x, y)), info, model.backend)
+    rotated = fit.factors.Q_G[0].T @ direct @ fit.factors.Q_A[0]
+    torch.testing.assert_close(fit.factors.Lambda_corrected[0], rotated.square().mean(dim=0))

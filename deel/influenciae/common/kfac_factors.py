@@ -7,6 +7,7 @@ from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 from math import prod
 from numbers import Integral
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple, Union, cast
 
 import numpy as np
@@ -14,6 +15,7 @@ import numpy as np
 from .._optional_imports import import_optional_module
 from ..types import DatasetLike, Tensor
 from ..utils.partitioning import as_batch_tuple, chunk_items, is_one_shot, slice_batch
+from ._kfac_checkpoint import checkpoint_options, read_checkpoint, write_checkpoint
 from ._kfac_layout import LayerInfo, LayerParameterMap, _swap_matrix_axes
 from ._kfac_layout import assemble_flat_gradients, pack_layer_gradient, unpack_layer_gradient
 from .backend import BaseBackend, Framework
@@ -176,9 +178,55 @@ def _fisher_config(model: BaseInfluenceModel, fisher_type: str) -> Optional[Dict
     return None
 
 
+def load_kfac_factors(
+    path: Union[str, Path],
+    model: BaseInfluenceModel,
+    layer_map: LayerParameterMap,
+    method: Literal["kfac", "ekfac"],
+    fisher_type: Literal["empirical", "true"],
+    n_ekfac_samples: Optional[int],
+) -> FittedKroneckerFactors:
+    """Reconstruct damping-independent fit state from a v4 checkpoint."""
+    expected = checkpoint_options(layer_map, method, fisher_type, _fisher_config(model, fisher_type), n_ekfac_samples)
+    backend = model.backend
+    blocks = read_checkpoint(path, layer_map, backend, expected)
+    factors = FittedKroneckerFactors(
+        layer_map, method=method, fisher_type=fisher_type, n_ekfac_samples=n_ekfac_samples,
+    )
+    for idx, tensors in blocks.items():
+        for name, value in tensors.items():
+            if name != "Lambda_corrected":
+                getattr(factors, name)[idx] = value
+    with _without_autocast(model):
+        if method == "kfac":
+            _diagonalize(factors, backend)
+        else:
+            factors.Lambda_corrected = {
+                info.layer_idx: backend.reshape(
+                    blocks[info.layer_idx]["Lambda_corrected"], (info.n_out, info.n_in_eff),
+                )
+                for info in layer_map.layers_info
+            }
+    return factors
+
+
+def save_kfac_factors(
+    path: Union[str, Path],
+    model: BaseInfluenceModel,
+    factors: FittedKroneckerFactors,
+    overwrite: bool,
+) -> None:
+    """Save data-derived curvature independently of the inverse's damping."""
+    expected = checkpoint_options(
+        factors.layer_map, factors.method, factors.fisher_type, _fisher_config(model, factors.fisher_type),
+        factors.n_ekfac_samples,
+    )
+    write_checkpoint(path, factors.layer_map, model.backend, expected, vars(factors), overwrite)
+
+
 def fit_kfac_factors(
     model: BaseInfluenceModel,
-    train_dataset: DatasetLike,
+    train_dataset: Optional[DatasetLike],
     layer_map: LayerParameterMap,
     module_partition_size: Optional[int] = None,
     offload_activations_to_cpu: bool = False,
@@ -186,6 +234,8 @@ def fit_kfac_factors(
 ) -> FittedKroneckerFactors:
     """Fit the expand approximation in one pass per layer partition."""
     backend = model.backend
+    if train_dataset is None:
+        raise ValueError("Provide a train_dataset to fit K-FAC factors.")
     capture = _capture_module(backend)
     fisher_config = _fisher_config(model, fisher_type)
     partitions = _fit_partitions(layer_map, train_dataset, module_partition_size)
@@ -215,10 +265,10 @@ def _accumulate_factors(
     fisher_config: Optional[Dict[str, Any]],
 ) -> None:
     backend = model.backend
-    a_sums = {}
-    g_sums = {}
-    activation_counts = {}
-    invoked = set()
+    a_sums: Dict[int, Tensor] = {}
+    g_sums: Dict[int, Tensor] = {}
+    activation_counts: Dict[int, float] = {}
+    invoked: set[int] = set()
     n_examples = n_batches = 0
     for batch in train_dataset:
         inputs, targets, sample_weight = model.process_batch_for_loss_fn(as_batch_tuple(batch))
@@ -239,7 +289,7 @@ def _accumulate_factors(
                 active_labels = _position_weights(label_mask, a, positions, convolution, backend)
                 if active_labels is not None:
                     weights = active_labels if weights is None else weights * active_labels
-                count = batch_size * int(a.shape[1])
+                count = float(batch_size * int(a.shape[1]))
                 if weights is not None:
                     # Empirical binarizes weights != 0 on A while true Fisher weights A linearly via sqrt(weights);
                     # d is not re-masked because backprop already carries the loss weights.
@@ -276,7 +326,7 @@ def _accumulate_factors(
 
 def fit_ekfac_factors(
     model: BaseInfluenceModel,
-    train_dataset: DatasetLike,
+    train_dataset: Optional[DatasetLike],
     layer_map: LayerParameterMap,
     n_ekfac_samples: Optional[int] = None,
     module_partition_size: Optional[int] = None,
@@ -284,6 +334,8 @@ def fit_ekfac_factors(
     fisher_type: Literal["empirical", "true"] = "empirical",
 ) -> FittedKroneckerFactors:
     """Fit the Kronecker eigenbasis and replay data to correct its spectrum."""
+    if train_dataset is None:
+        raise ValueError("Provide a train_dataset to fit EK-FAC factors.")
     if n_ekfac_samples is not None and (
         isinstance(n_ekfac_samples, bool) or not isinstance(n_ekfac_samples, Integral) or n_ekfac_samples <= 0
     ):
@@ -319,12 +371,14 @@ def _correct_spectrum(
     backend = model.backend
     n_samples = 0
     cap = factors.n_ekfac_samples
-    sums = {}
+    sums: Dict[int, Tensor] = {}
     for batch in train_dataset:
         inputs, targets, sample_weight = model.process_batch_for_loss_fn(as_batch_tuple(batch))
         batch_size = _infer_batch_size(inputs, targets, backend)
         if cap is not None and batch_size > cap - n_samples:
-            inputs, targets, sample_weight = slice_batch((inputs, targets, sample_weight), 0, cap - n_samples, batch_size)
+            inputs, targets, sample_weight = slice_batch(
+                (inputs, targets, sample_weight), 0, cap - n_samples, batch_size,
+            )
             batch_size = cap - n_samples
         n_samples += batch_size
         calls = capture.capture_batch(

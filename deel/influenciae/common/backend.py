@@ -185,33 +185,33 @@ class BaseBackend(ABC):  # pylint: disable=too-many-public-methods
     Abstract base class for framework-specific backend operations.
     """
 
+    @abstractmethod
     def get_named_layers(self, model: Model, recursive: bool = False) -> List[Tuple[str, Layer]]:
         """Return named layers in backend traversal order."""
-        raise NotImplementedError
 
+    @abstractmethod
     def is_conv2d_layer(self, layer: Layer) -> bool:
         """Return whether the layer is a 2-D convolution."""
-        raise NotImplementedError
 
+    @abstractmethod
     def get_layer_weight_and_bias(self, layer: Layer) -> Tuple[Tensor, Optional[Tensor]]:
         """Return an affine layer's kernel and optional bias."""
-        raise NotImplementedError
 
+    @abstractmethod
     def to_cpu(self, tensor: Tensor) -> Tensor:
         """Place a tensor in CPU memory."""
-        raise NotImplementedError
 
+    @abstractmethod
     def to_device(self, tensor: Tensor, reference: Tensor) -> Tensor:
         """Place a tensor on the reference tensor's device."""
-        raise NotImplementedError
 
+    @abstractmethod
     def float64_dtype(self) -> DType:
         """Return the backend's float64 dtype."""
-        raise NotImplementedError
 
+    @abstractmethod
     def eigh(self, tensor: Tensor) -> Tuple[Tensor, Tensor]:
         """Return eigenvalues and column eigenvectors of a symmetric matrix."""
-        raise NotImplementedError
 
     def outer(self, a: Tensor, b: Tensor) -> Tensor:
         """Return the outer product of two vectors."""

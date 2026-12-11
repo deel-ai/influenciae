@@ -3,6 +3,8 @@
 # CRIAQ and ANITI - https://www.deel.ai/
 # =====================================================================================
 """Independent TensorFlow checks for K-FAC's watched layout and curvature."""
+import json
+
 import numpy as np
 import pytest
 import tensorflow as tf
@@ -620,3 +622,139 @@ def test_true_fisher_covariance(categorical):
     np.testing.assert_allclose(fit.factors.A[idx], [[3.25]])
     expected = [[0.5, -0.5], [-0.5, 0.5]] if categorical else [[2., 0.], [0., 2.]]
     np.testing.assert_allclose(fit.factors.G[idx], expected, atol=0.3)
+
+
+def test_v4_rejects_stale_versions_and_corrupt_tensors(tmp_path):
+    core = tf.keras.Sequential([tf.keras.layers.Input((2,)), tf.keras.layers.Dense(2)])
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    x = tf.eye(2)
+
+    for version in (1, 2, 3):
+        path = tmp_path / f"v{version}"
+        KfacIHVP(model, [(x, x)], factors_path=path)
+        meta_path = path / "metadata.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["schema_version"] = version
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        with pytest.raises(ValueError, match="recompute"):
+            KfacIHVP(model, factors_path=path)
+
+    bad_shape = tmp_path / "bad_shape"
+    KfacIHVP(model, [(x, x)], factors_path=bad_shape)
+    meta_path = bad_shape / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    a_entry = meta["layers"][0]["tensors"]["A"]
+    np.save(bad_shape / a_entry["file"], np.zeros((1, 1), dtype=np.float32), allow_pickle=False)
+    a_entry["shape"] = [1, 1]
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="recompute"):
+        KfacIHVP(model, factors_path=bad_shape)
+
+    bad_dtype = tmp_path / "bad_dtype"
+    KfacIHVP(model, [(x, x)], factors_path=bad_dtype)
+    meta_path = bad_dtype / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    a_entry = meta["layers"][0]["tensors"]["A"]
+    np.save(bad_dtype / a_entry["file"], np.zeros((3, 3), dtype=np.float64), allow_pickle=False)
+    a_entry["dtype"] = "float64"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="recompute"):
+        KfacIHVP(model, factors_path=bad_dtype)
+
+    missing_file = tmp_path / "missing_file"
+    KfacIHVP(model, [(x, x)], factors_path=missing_file)
+    meta = json.loads((missing_file / "metadata.json").read_text(encoding="utf-8"))
+    (missing_file / meta["layers"][0]["tensors"]["G"]["file"]).unlink()
+    with pytest.raises(ValueError, match="recompute"):
+        KfacIHVP(model, factors_path=missing_file)
+
+    corrupt_json = tmp_path / "corrupt_json"
+    KfacIHVP(model, [(x, x)], factors_path=corrupt_json)
+    (corrupt_json / "metadata.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="recompute"):
+        KfacIHVP(model, factors_path=corrupt_json)
+
+
+def test_checkpoint_rollback_and_unrelated_dir_rejection(tmp_path, monkeypatch):
+    from deel.influenciae.utils import partitioning
+
+    path = tmp_path / "curvature"
+    core = tf.keras.Sequential([tf.keras.layers.Input((1,)), tf.keras.layers.Dense(1)])
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    x = tf.ones((2, 1))
+    KfacIHVP(model, [(x, x)], factors_path=path)
+    initial = {file.name: file.read_bytes() for file in path.iterdir()}
+    replace = partitioning.os.replace
+
+    def fail_publish(src, dst):
+        if ".stage-" in src.name:
+            raise OSError("publish failed")
+        replace(src, dst)
+
+    monkeypatch.setattr(partitioning.os, "replace", fail_publish)
+    with pytest.raises(OSError, match="publish failed"):
+        KfacIHVP(model, [(x, x * 2)], factors_path=path, overwrite_factors=True)
+    assert {file.name: file.read_bytes() for file in path.iterdir()} == initial
+
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    notes = unrelated / "notes.txt"
+    notes.write_text("keep", encoding="utf-8")
+    for overwrite in (False, True):
+        with pytest.raises(ValueError, match="unrelated"):
+            KfacIHVP(model, [(x, x)], factors_path=unrelated, overwrite_factors=overwrite)
+        assert notes.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.parametrize("ihvp", [KfacIHVP, EkfacIHVP])
+def test_v4_reuses_factors_without_accessing_dataset(ihvp, tmp_path):
+    class Unavailable:
+        def __iter__(self):
+            pytest.fail("checkpoint loading must not iterate the dataset")
+
+    core = tf.keras.Sequential([tf.keras.layers.Input((2,)), tf.keras.layers.Dense(2)])
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    x = tf.eye(2)
+    path = tmp_path / "curvature"
+    ihvp(model, [(x, x)], factors_path=path)
+    loaded = ihvp(model, Unavailable(), damping=0.2, factors_path=path)
+    fresh = ihvp(model, [(x, x)], damping=0.2)
+    raw = tf.reshape(tf.range(6, dtype=tf.float32), (1, 6))
+    np.testing.assert_allclose(
+        loaded._compute_ihvp_single_batch((raw,), False), fresh._compute_ihvp_single_batch((raw,), False),
+    )
+
+
+def test_empirical_sequence_masks():
+    core = tf.keras.Sequential([
+        tf.keras.layers.Input((2, 1)), tf.keras.layers.Dense(1, use_bias=False, kernel_initializer="ones"),
+    ])
+
+    def loss(targets, predictions, weights):
+        return tf.squeeze(tf.square(targets - predictions), axis=2) * weights
+
+    model = BaseInfluenceModel(core, loss_function=loss)
+    x = tf.constant([[[1.], [2.]], [[3.], [4.]]])
+    mask = tf.constant([[1., 0.], [0., 2.]])
+    fit = KfacIHVP(model, [(x, tf.zeros_like(x), mask)])
+    idx = fit.layer_map.layers_info[0].layer_idx
+    np.testing.assert_allclose(fit.factors.A[idx], [[8.5]])
+    np.testing.assert_allclose(fit.factors.G[idx], [[130.]])
+
+
+def test_traced_keras_reports_missing_capture():
+    class Traced(tf.keras.Model):
+        def __init__(self):
+            super().__init__()
+            self.dense = tf.keras.layers.Dense(2)
+
+        @tf.function
+        def call(self, inputs):
+            return self.dense(inputs)
+
+    core = Traced()
+    x = tf.eye(2)
+    core(x, training=False)
+    model = BaseInfluenceModel(core, loss_function=lambda targets, predictions: tf.square(targets - predictions))
+    with pytest.raises(RuntimeError, match="eager"):
+        KfacIHVP(model, [(x, x)])
