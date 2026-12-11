@@ -15,6 +15,8 @@ from math import isfinite
 from pathlib import Path
 from typing import Callable, List, Literal, Optional, Tuple, Union
 
+import numpy as np
+
 from .backend import BaseBackend
 from ._kfac_checkpoint import check_checkpoint_directory, checkpoint_available, check_writable_checkpoint
 from ._kfac_layout import LayerParameterMap
@@ -77,6 +79,21 @@ class InverseHessianVectorProduct(ABC):
             A tensor containing a rank-1 tensor per input point.
         """
         raise NotImplementedError
+
+    @property
+    def supports_query_preconditioning(self) -> bool:
+        """Whether the calculator supports applying a fixed inverse on the query side."""
+        return False
+
+    def precondition_gradient(self, gradient: Tensor) -> Tensor:
+        """Apply the inverse to flat gradient rows of shape ``(batch, nb_params)``."""
+        if not self.supports_query_preconditioning:
+            raise NotImplementedError("This IHVP does not support query-side preconditioning.")
+        return self.backend.transpose(self._compute_ihvp_single_batch((gradient,), use_gradient=False))
+
+    def precondition_query_gradient(self, gradient: Tensor) -> Tensor:
+        """Apply the adjoint inverse to flat gradient rows for query-side scoring."""
+        return self.precondition_gradient(gradient)
 
     def compute_ihvp(self, group: DatasetLike, use_gradient: bool = True) -> DatasetLike:
         """
@@ -201,6 +218,27 @@ class ExactIHVP(InverseHessianVectorProduct):
         else:
             raise ArgumentError(None, "Either train_dataset or train_hessian can be set to None, but not both")
 
+    @property
+    def supports_query_preconditioning(self) -> bool:
+        # A supplied matrix hasn't necessarily come from a Hessian computation.
+        if self.hessian is None:
+            return True
+        hessian = self.backend.to_numpy(self.hessian)
+        if hessian.ndim != 2 or hessian.shape[0] != hessian.shape[1]:
+            return False
+        return bool(np.allclose(hessian, hessian.T, rtol=1e-5, atol=1e-6))
+
+    def precondition_gradient(self, gradient: Tensor) -> Tensor:
+        backend = self.backend
+        rows = backend.cast(gradient, backend.get_dtype(self.inv_hessian))
+        return backend.transpose(backend.matmul(self.inv_hessian, backend.transpose(rows)))
+
+    def precondition_query_gradient(self, gradient: Tensor) -> Tensor:
+        backend = self.backend
+        rows = backend.cast(gradient, backend.get_dtype(self.inv_hessian))
+        # A pseudoinverse of a nearly symmetric Hessian can be far from symmetric.
+        return backend.matmul(rows, self.inv_hessian)
+
     def _compute_inv_hessian(self, dataset: DatasetLike) -> Tensor:
         """
         Compute the (pseudo)-inverse of the hessian matrix wrt to the model's parameters using
@@ -259,10 +297,7 @@ class ExactIHVP(InverseHessianVectorProduct):
         else:
             grads = self.backend.reshape(group_batch[0], (-1, self.model.nb_params))
 
-        inv_hess_dtype = self.backend.get_dtype(self.inv_hessian)
-        grads_cast = self.backend.cast(grads, inv_hess_dtype)
-        ihvp = self.backend.matmul(self.inv_hessian, self.backend.transpose(grads_cast))
-        return ihvp
+        return self.backend.transpose(self.precondition_gradient(grads))
 
     def _compute_hvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
         """
@@ -930,6 +965,13 @@ class KfacIHVP(InverseHessianVectorProduct):
     def _compute_ihvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
         return _kronecker_batch(self._operator, self.model, group_batch, use_gradient)
 
+    @property
+    def supports_query_preconditioning(self) -> bool:
+        return True
+
+    def precondition_gradient(self, gradient: Tensor) -> Tensor:
+        return self._operator.apply_flat(gradient)
+
     def _compute_hvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
         raise NotImplementedError("K-FAC does not provide Hessian-vector products.")
 
@@ -994,6 +1036,13 @@ class EkfacIHVP(InverseHessianVectorProduct):
 
     def _compute_ihvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
         return _kronecker_batch(self._operator, self.model, group_batch, use_gradient)
+
+    @property
+    def supports_query_preconditioning(self) -> bool:
+        return True
+
+    def precondition_gradient(self, gradient: Tensor) -> Tensor:
+        return self._operator.apply_flat(gradient)
 
     def _compute_hvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
         raise NotImplementedError("EK-FAC does not provide Hessian-vector products.")

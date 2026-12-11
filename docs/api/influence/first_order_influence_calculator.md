@@ -92,6 +92,8 @@ identity. Use `overwrite_factors=True` to recompute a recognized checkpoint.
 Replacement is validated before publishing and restores the previous checkpoint
 if publication fails. Unrelated files are never replaced.
 
+For dense query-side scoring and ranking, see [Query batching](query_batching.md).
+
 ## Notebooks
 
 - [**Getting started**](https://drive.google.com/file/d/145Gi4gCYTKlRVJjsty5cPkdMGNJoNDws/view?usp=share_link)
