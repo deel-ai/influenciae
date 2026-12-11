@@ -1483,19 +1483,22 @@ def test_ekfac_relative_damping_and_singular_block_tf():
 
 
 def test_checkpoint_schema_v1_rejected_tf(tmp_path):
-    """Pre-fix schema v1 checkpoints must be rejected instead of silently reused."""
+    """Pre-fix schema v1 and v2 checkpoints must be rejected instead of silently reused."""
     import json
 
     model = _make_simple_mlp(seed=99)
     ds = _make_dataset(n_samples=8, n_features=4, n_outputs=2, seed=99, batch_size=4)
     inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
 
-    ckpt_dir = tmp_path / "old_v1_ckpt"
-    ckpt_dir.mkdir()
-    (ckpt_dir / "metadata.json").write_text(json.dumps({"schema_version": 1, "method": "kfac"}), encoding="utf-8")
-
-    with pytest.raises(ValueError, match="schema version"):
-        KfacIHVP(inf_model, ds, factors_path=str(ckpt_dir))
+    for old_version in (1, 2):
+        ckpt_dir = tmp_path / f"old_v{old_version}_ckpt"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "metadata.json").write_text(
+            json.dumps({"schema_version": old_version, "method": "kfac"}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="schema version"):
+            KfacIHVP(inf_model, ds, factors_path=str(ckpt_dir))
 
 
 # ---------------------------------------------------------------------------
@@ -1948,6 +1951,37 @@ def test_tf_categorical_true_fisher_scale_invariance_axis_ignore_class_and_bce()
         np.array([0.5, 2.0]),
         atol=0.2,
     )
+
+
+def test_checkpoint_v3_true_fisher_likelihood_validation_tf(tmp_path):
+    """Checkpoint v3 must round-trip true Fisher and reject likelihood changes with identical shapes."""
+    from tensorflow.keras.losses import BinaryCrossentropy
+
+    tf.random.set_seed(270)
+    model = Sequential([Input(shape=(3,), dtype=tf.float64), Dense(2, use_bias=True, dtype=tf.float64)])
+    x = tf.random.normal((8, 3), dtype=tf.float64)
+    y = tf.zeros((8, 2), dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(4)
+
+    inf_gauss = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+    ckpt_dir = tmp_path / "true_fisher_gauss_tf"
+    ek_saved = EkfacIHVP(inf_gauss, ds, damping=0.1, fisher_type="true", factors_path=str(ckpt_dir))
+
+    ek_loaded = EkfacIHVP(inf_gauss, ds, damping=0.1, fisher_type="true", factors_path=str(ckpt_dir))
+    np.testing.assert_allclose(
+        ek_saved.factors.Lambda_corrected[0].numpy(),
+        ek_loaded.factors.Lambda_corrected[0].numpy(),
+        atol=0.0,
+    )
+
+    inf_bern = InfluenceModel(
+        model,
+        start_layer=0,
+        last_layer=-1,
+        loss_function=BinaryCrossentropy(from_logits=True, reduction=Reduction.NONE),
+    )
+    with pytest.raises(ValueError, match="true_fisher_loss_config"):
+        EkfacIHVP(inf_bern, ds, damping=0.1, fisher_type="true", factors_path=str(ckpt_dir))
 
 
 def test_exact_n_ekfac_samples_invariance_across_batch_sizes_tf():

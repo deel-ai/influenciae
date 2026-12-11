@@ -69,8 +69,9 @@ Iterative methods (`ConjugateGradientDescentIHVP`, `LissaIHVP`) keep the train-s
   $\lambda_l = 0.1\,\mathrm{mean}(\Lambda_l)$. Singular blocks (e.g. zero-curvature layers under
   relative damping) are controlled via `singular_block_policy="zero"` (default pseudoinverse zeroing)
   or `"raise"`.
-- **Factor checkpoints:** Factor directories use schema version 2 and validate parameter spans,
-  capture semantics, and Fisher semantics on load; stale v1 checkpoints are rejected.
+- **Factor checkpoints:** Factor directories use schema version 3 and validate parameter spans,
+  capture semantics, Fisher semantics, and true-Fisher likelihood/options (`from_logits`, `axis`,
+  `ignore_index`/`ignore_class`) on load; stale v1/v2 or incompatible checkpoints are rejected.
 
 ## Streaming vs nested storage contract
 

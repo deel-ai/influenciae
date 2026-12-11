@@ -1346,19 +1346,22 @@ def test_ekfac_relative_damping_and_singular_block_pytorch():
 
 
 def test_checkpoint_schema_v1_rejected_pytorch(tmp_path):
-    """Pre-fix schema v1 checkpoints must be rejected instead of silently reused."""
+    """Pre-fix schema v1 and v2 checkpoints must be rejected instead of silently reused."""
     import json
 
     model = _make_simple_mlp(seed=99)
     loader = _make_dataset(n_samples=8, n_features=4, n_outputs=2, seed=99, batch_size=4)
     inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
 
-    ckpt_dir = tmp_path / "old_v1_ckpt"
-    ckpt_dir.mkdir()
-    (ckpt_dir / "metadata.json").write_text(json.dumps({"schema_version": 1, "method": "kfac"}), encoding="utf-8")
-
-    with pytest.raises(ValueError, match="schema version"):
-        KfacIHVP(inf_model, loader, factors_path=str(ckpt_dir))
+    for old_version in (1, 2):
+        ckpt_dir = tmp_path / f"old_v{old_version}_ckpt"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "metadata.json").write_text(
+            json.dumps({"schema_version": old_version, "method": "kfac"}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="schema version"):
+            KfacIHVP(inf_model, loader, factors_path=str(ckpt_dir))
 
 
 # ---------------------------------------------------------------------------
@@ -1703,6 +1706,34 @@ def test_true_fisher_bce_and_ekfac_pytorch():
         np.array([0.5, 2.0]),
         atol=0.2,
     )
+
+
+def test_checkpoint_v3_true_fisher_likelihood_validation_pytorch(tmp_path):
+    """Checkpoint v3 must round-trip true Fisher and reject likelihood changes with identical shapes."""
+    torch.manual_seed(220)
+    model = nn.Sequential(nn.Linear(3, 2, bias=True, dtype=torch.float64))
+    x = torch.randn(8, 3, dtype=torch.float64)
+    y = torch.zeros(8, 2, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y), batch_size=4, shuffle=False)
+
+    inf_gauss = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    ckpt_dir = tmp_path / "true_fisher_gauss"
+    ek_saved = EkfacIHVP(inf_gauss, loader, damping=0.1, fisher_type="true", factors_path=str(ckpt_dir))
+
+    # Same-configuration reload succeeds and reproduces exact factors
+    ek_loaded = EkfacIHVP(inf_gauss, loader, damping=0.1, fisher_type="true", factors_path=str(ckpt_dir))
+    np.testing.assert_allclose(
+        ek_saved.factors.Lambda_corrected[0].numpy(),
+        ek_loaded.factors.Lambda_corrected[0].numpy(),
+        atol=0.0,
+    )
+
+    # Identical model/shapes with Bernoulli likelihood must be rejected on reload
+    inf_bern = InfluenceModel(
+        model, start_layer=0, last_layer=-1, loss_function=nn.BCEWithLogitsLoss(reduction="none")
+    )
+    with pytest.raises(ValueError, match="true_fisher_loss_config"):
+        EkfacIHVP(inf_bern, loader, damping=0.1, fisher_type="true", factors_path=str(ckpt_dir))
 
 
 def test_exact_n_ekfac_samples_invariance_across_batch_sizes_pytorch():

@@ -63,11 +63,11 @@ from .backend import BaseBackend
 from .model_wrappers import BaseInfluenceModel
 
 
-_FACTOR_CHECKPOINT_SCHEMA_VERSION = 2
+_FACTOR_CHECKPOINT_SCHEMA_VERSION = 3
 _FACTOR_CHECKPOINT_METADATA_FILE = "metadata.json"
-_CAPTURE_SEMANTICS_VERSION = "preactivation_per_example_v2"
+_CAPTURE_SEMANTICS_VERSION = "preactivation_per_example_v3"
 _KFAC_LOCATION_SCALING = "expand"
-_TRUE_FISHER_SCORE_SEMANTICS = "distribution_nll_v2"
+_TRUE_FISHER_SCORE_SEMANTICS = "distribution_nll_v3"
 
 
 def _no_grad_context(backend: BaseBackend) -> Any:
@@ -160,6 +160,127 @@ def _check_forward_capture_coverage(
             "with run_eagerly=True or without pre-traced @tf.function call wrappers) so "
             "preactivation capture can intercept layer calls."
         )
+
+
+def _extract_true_fisher_loss_config_pytorch(loss_function: LossFunction) -> Dict[str, Any]:
+    """Validate a PyTorch loss for ``fisher_type='true'`` and return its canonical config."""
+    from torch import nn  # pylint: disable=import-outside-toplevel
+
+    if isinstance(loss_function, nn.MSELoss):
+        return {
+            "family": "gaussian",
+            "from_logits": None,
+            "axis": None,
+            "ignore_index": None,
+        }
+    if isinstance(loss_function, nn.CrossEntropyLoss):
+        if getattr(loss_function, "weight", None) is not None:
+            raise ValueError(
+                "fisher_type='true' does not support nn.CrossEntropyLoss with class weights."
+            )
+        if float(getattr(loss_function, "label_smoothing", 0.0)) != 0.0:
+            raise ValueError(
+                "fisher_type='true' does not support nn.CrossEntropyLoss with label_smoothing != 0."
+            )
+        return {
+            "family": "categorical",
+            "from_logits": True,
+            "axis": 1,
+            "ignore_index": int(getattr(loss_function, "ignore_index", -100)),
+        }
+    if isinstance(loss_function, nn.BCEWithLogitsLoss):
+        if getattr(loss_function, "weight", None) is not None:
+            raise ValueError(
+                "fisher_type='true' does not support nn.BCEWithLogitsLoss with weight != None."
+            )
+        if getattr(loss_function, "pos_weight", None) is not None:
+            raise ValueError(
+                "fisher_type='true' does not support nn.BCEWithLogitsLoss with pos_weight != None."
+            )
+        return {
+            "family": "bernoulli",
+            "from_logits": True,
+            "axis": None,
+            "ignore_index": None,
+        }
+    if isinstance(loss_function, nn.BCELoss):
+        if getattr(loss_function, "weight", None) is not None:
+            raise ValueError(
+                "fisher_type='true' does not support nn.BCELoss with weight != None."
+            )
+        return {
+            "family": "bernoulli",
+            "from_logits": False,
+            "axis": None,
+            "ignore_index": None,
+        }
+    raise ValueError(
+        f"fisher_type='true' is not supported for loss {type(loss_function).__name__}; "
+        "supported PyTorch losses are MSELoss, CrossEntropyLoss (unweighted, no label smoothing), "
+        "BCEWithLogitsLoss (unweighted), and BCELoss (unweighted)."
+    )
+
+
+def _extract_true_fisher_loss_config_tensorflow(loss_function: LossFunction) -> Dict[str, Any]:
+    """Validate a TensorFlow loss for ``fisher_type='true'`` and return its canonical config."""
+    import tensorflow as tf  # pylint: disable=import-outside-toplevel
+
+    if isinstance(loss_function, tf.keras.losses.MeanSquaredError):
+        return {
+            "family": "gaussian",
+            "from_logits": None,
+            "axis": None,
+            "ignore_class": None,
+        }
+    if isinstance(
+        loss_function,
+        (
+            tf.keras.losses.CategoricalCrossentropy,
+            tf.keras.losses.SparseCategoricalCrossentropy,
+        ),
+    ):
+        if float(_keras_loss_option(loss_function, "label_smoothing", 0.0) or 0.0) != 0.0:
+            raise ValueError(
+                f"fisher_type='true' does not support {type(loss_function).__name__} "
+                "with label_smoothing != 0."
+            )
+        raw_axis = _keras_loss_option(loss_function, "axis", -1)
+        axis = -1 if raw_axis is None else int(raw_axis)
+        raw_ignore = _keras_loss_option(loss_function, "ignore_class", None)
+        ignore_class = None if raw_ignore is None else int(raw_ignore)
+        return {
+            "family": "categorical",
+            "from_logits": bool(_keras_loss_option(loss_function, "from_logits", False)),
+            "axis": axis,
+            "ignore_class": ignore_class,
+        }
+    if isinstance(loss_function, tf.keras.losses.BinaryCrossentropy):
+        if float(_keras_loss_option(loss_function, "label_smoothing", 0.0) or 0.0) != 0.0:
+            raise ValueError(
+                f"fisher_type='true' does not support {type(loss_function).__name__} "
+                "with label_smoothing != 0."
+            )
+        return {
+            "family": "bernoulli",
+            "from_logits": bool(_keras_loss_option(loss_function, "from_logits", False)),
+            "axis": None,
+            "ignore_class": None,
+        }
+    raise ValueError(
+        f"fisher_type='true' is not supported for loss {type(loss_function).__name__}; "
+        "supported TensorFlow losses are MeanSquaredError, CategoricalCrossentropy, "
+        "SparseCategoricalCrossentropy, and BinaryCrossentropy (with label_smoothing=0)."
+    )
+
+
+def _extract_true_fisher_loss_config(
+    loss_function: LossFunction,
+    backend: BaseBackend,
+) -> Dict[str, Any]:
+    """Validate *loss_function* for ``fisher_type='true'`` and return its canonical config."""
+    if backend.framework.value == "pytorch":
+        return _extract_true_fisher_loss_config_pytorch(loss_function)
+    return _extract_true_fisher_loss_config_tensorflow(loss_function)
 
 
 def _shape_to_list(shape: Optional[Tuple[int, ...]]) -> Optional[List[Optional[int]]]:
@@ -279,6 +400,16 @@ def _validate_checkpoint_compatibility(
             raise ValueError(
                 "Factor checkpoint true_fisher_score_semantics mismatch: "
                 f"expected '{_TRUE_FISHER_SCORE_SEMANTICS}', got {score_semantics!r}."
+            )
+        expected_loss_config = _extract_true_fisher_loss_config(
+            model.loss_function,
+            model.backend,
+        )
+        saved_loss_config = metadata.get("true_fisher_loss_config")
+        if saved_loss_config != expected_loss_config:
+            raise ValueError(
+                "Factor checkpoint true_fisher_loss_config mismatch: "
+                f"expected {expected_loss_config!r}, got {saved_loss_config!r}."
             )
 
     checkpoint_nb_params = metadata.get("nb_params")
@@ -1073,6 +1204,11 @@ class KroneckerFactors:
             "true_fisher_score_semantics": (
                 _TRUE_FISHER_SCORE_SEMANTICS if self.fisher_type == "true" else None
             ),
+            "true_fisher_loss_config": (
+                _extract_true_fisher_loss_config(self.model.loss_function, self.backend)
+                if self.fisher_type == "true"
+                else None
+            ),
             "method": method,
             "fisher_type": self.fisher_type,
             "nb_params": int(self.model.nb_params),
@@ -1184,66 +1320,7 @@ class KroneckerFactors:
 
     def _validate_true_fisher_loss(self, loss_function: LossFunction) -> None:
         """Validate that *loss_function* has a well-defined true Fisher score."""
-        if self.backend.framework.value == "pytorch":
-            from torch import nn  # pylint: disable=import-outside-toplevel
-
-            if isinstance(loss_function, nn.MSELoss):
-                return
-            if isinstance(loss_function, nn.CrossEntropyLoss):
-                if getattr(loss_function, "weight", None) is not None:
-                    raise ValueError(
-                        "fisher_type='true' does not support nn.CrossEntropyLoss with class weights."
-                    )
-                if float(getattr(loss_function, "label_smoothing", 0.0)) != 0.0:
-                    raise ValueError(
-                        "fisher_type='true' does not support nn.CrossEntropyLoss with label_smoothing != 0."
-                    )
-                return
-            if isinstance(loss_function, nn.BCEWithLogitsLoss):
-                if getattr(loss_function, "weight", None) is not None:
-                    raise ValueError(
-                        "fisher_type='true' does not support nn.BCEWithLogitsLoss with weight != None."
-                    )
-                if getattr(loss_function, "pos_weight", None) is not None:
-                    raise ValueError(
-                        "fisher_type='true' does not support nn.BCEWithLogitsLoss with pos_weight != None."
-                    )
-                return
-            if isinstance(loss_function, nn.BCELoss):
-                if getattr(loss_function, "weight", None) is not None:
-                    raise ValueError(
-                        "fisher_type='true' does not support nn.BCELoss with weight != None."
-                    )
-                return
-            raise ValueError(
-                f"fisher_type='true' is not supported for loss {type(loss_function).__name__}; "
-                "supported PyTorch losses are MSELoss, CrossEntropyLoss (unweighted, no label smoothing), "
-                "BCEWithLogitsLoss (unweighted), and BCELoss (unweighted)."
-            )
-
-        import tensorflow as tf
-
-        if isinstance(loss_function, tf.keras.losses.MeanSquaredError):
-            return
-        if isinstance(
-            loss_function,
-            (
-                tf.keras.losses.CategoricalCrossentropy,
-                tf.keras.losses.SparseCategoricalCrossentropy,
-                tf.keras.losses.BinaryCrossentropy,
-            ),
-        ):
-            if float(_keras_loss_option(loss_function, "label_smoothing", 0.0) or 0.0) != 0.0:
-                raise ValueError(
-                    f"fisher_type='true' does not support {type(loss_function).__name__} "
-                    "with label_smoothing != 0."
-                )
-            return
-        raise ValueError(
-            f"fisher_type='true' is not supported for loss {type(loss_function).__name__}; "
-            "supported TensorFlow losses are MeanSquaredError, CategoricalCrossentropy, "
-            "SparseCategoricalCrossentropy, and BinaryCrossentropy (with label_smoothing=0)."
-        )
+        _extract_true_fisher_loss_config(loss_function, self.backend)
 
     def _symmetrize_matrix(self, matrix: Tensor) -> Tensor:
         """Return the symmetric part of a square matrix outside autograd."""
