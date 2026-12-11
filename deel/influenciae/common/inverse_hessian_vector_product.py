@@ -7,12 +7,27 @@ Module implementing the different approaches for computing and approximating the
 inverse-hessian-vector product: an essential block in the computation of influence
 functions.
 """
+# pylint: disable=too-many-lines
 from abc import ABC, abstractmethod
 from enum import Enum
 from argparse import ArgumentError
-from typing import Callable, List, Optional, Tuple, Union
+from math import isfinite
+from pathlib import Path
+from typing import Callable, List, Literal, Optional, Tuple, Union
 
 from .backend import BaseBackend
+from ._kfac_checkpoint import check_checkpoint_directory, checkpoint_available, check_writable_checkpoint
+from ._kfac_layout import LayerParameterMap
+from .kfac_factors import (
+    FittedKroneckerFactors,
+    _KroneckerBlockOperator,
+    _safe_inverse_eigenvalues,
+    _without_autocast,
+    fit_ekfac_factors,
+    fit_kfac_factors,
+    load_kfac_factors,
+    save_kfac_factors,
+)
 from .model_wrappers import BaseInfluenceModel, InfluenceModel
 
 from ..types import DatasetLike, Model, Tensor, WeightVariable
@@ -36,6 +51,7 @@ class InverseHessianVectorProduct(ABC):
         self.model = model
         self.train_set = train_dataset
         self.backend: BaseBackend = model.backend
+        self.cardinality: Optional[int] = None
 
         if train_dataset is not None:
             self.cardinality = self.backend.get_dataset_cardinality(train_dataset)
@@ -822,6 +838,167 @@ class LissaIHVP(IterativeIHVP):
         return ihvp_result
 
 
+def _validate_kronecker_damping(damping: float, singular_block_policy: str) -> None:
+    if isinstance(damping, bool) or not isfinite(damping) or damping < 0:
+        raise ValueError("damping must be finite and non-negative.")
+    if singular_block_policy not in ("zero", "raise"):
+        raise ValueError("singular_block_policy must be either 'zero' or 'raise'.")
+
+
+def _kronecker_batch(
+    operator: _KroneckerBlockOperator,
+    model: BaseInfluenceModel,
+    batch: Tuple[Tensor, ...],
+    use_gradient: bool,
+) -> Tensor:
+    with _without_autocast(model, gradients=use_gradient):
+        if use_gradient:
+            # The PyTorch Jacobian fallback uses autograd even when the solve itself doesn't.
+            gradient = model.batch_jacobian_tensor(batch)
+        else:
+            gradient = batch[0]
+        rows = model.backend.reshape(gradient, (-1, model.nb_params))
+        return model.backend.transpose(operator.apply_flat(rows))
+
+
+def _fit_or_load_kronecker(
+    model: BaseInfluenceModel,
+    layer_map: LayerParameterMap,
+    method: Literal["kfac", "ekfac"],
+    fisher_type: Literal["empirical", "true"],
+    n_samples: Optional[int],
+    path: Optional[Union[str, Path]],
+    overwrite: bool,
+    fit: Callable[[], FittedKroneckerFactors],
+) -> FittedKroneckerFactors:
+    if path is not None:
+        if not overwrite and checkpoint_available(path):
+            check_checkpoint_directory(path)
+            return load_kfac_factors(path, model, layer_map, method, fisher_type, n_samples)
+        check_writable_checkpoint(path, overwrite)
+    factors = fit()
+    if path is not None:
+        save_kfac_factors(path, model, factors, overwrite)
+    return factors
+
+
+class KfacIHVP(InverseHessianVectorProduct):
+    """K-FAC inverse on the model's watched affine parameters.
+
+    The selected Dense/Linear and standard Conv2D/Conv2d blocks approximate
+    curvature with a Kronecker product. Unmapped parameters produce zeros.
+    """
+
+    def __init__(
+        self,
+        model: BaseInfluenceModel,
+        train_dataset: Optional[DatasetLike] = None,
+        damping: float = 1e-4,
+        target_layers: Optional[List[int]] = None,
+        fisher_type: Literal["empirical", "true"] = "empirical",
+        module_partition_size: Optional[int] = None,
+        offload_activations_to_cpu: bool = False,
+        layer_collection: str = "top_level",
+        factors_path: Optional[str] = None,
+        overwrite_factors: bool = False,
+        singular_block_policy: str = "zero",
+    ):
+        _validate_kronecker_damping(damping, singular_block_policy)
+        # Count batches while fitting; the generic constructor may scan the dataset.
+        super().__init__(model, None)
+        self.train_set = train_dataset
+        self.damping = damping
+        self.fisher_type = fisher_type
+        self.layer_map = LayerParameterMap(model, target_layers, layer_collection)
+        self.factors = _fit_or_load_kronecker(
+            model, self.layer_map, "kfac", fisher_type, None, factors_path, overwrite_factors,
+            lambda: fit_kfac_factors(
+                model, train_dataset, self.layer_map, module_partition_size, offload_activations_to_cpu, fisher_type,
+            ),
+        )
+        self.cardinality = self.factors.n_batches
+        with _without_autocast(model):
+            inverse = {}
+            for info in self.layer_map.layers_info:
+                idx = info.layer_idx
+                spectrum = self.backend.outer(self.factors.Lambda_G[idx], self.factors.Lambda_A[idx])
+                inverse[idx] = _safe_inverse_eigenvalues(
+                    spectrum, damping, max(info.n_out, info.n_in_eff), singular_block_policy, self.backend,
+                )
+        self._operator = _KroneckerBlockOperator(model, self.factors, inverse)
+
+    def _compute_ihvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
+        return _kronecker_batch(self._operator, self.model, group_batch, use_gradient)
+
+    def _compute_hvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
+        raise NotImplementedError("K-FAC does not provide Hessian-vector products.")
+
+
+class EkfacIHVP(InverseHessianVectorProduct):
+    """EK-FAC inverse with a per-example spectrum correction.
+
+    Scalar damping defaults to 1e-4. Relative damping defaults to 0.1 times
+    each block's mean corrected eigenvalue.
+    """
+
+    def __init__(
+        self,
+        model: BaseInfluenceModel,
+        train_dataset: Optional[DatasetLike] = None,
+        damping: Optional[float] = None,
+        target_layers: Optional[List[int]] = None,
+        n_ekfac_samples: Optional[int] = None,
+        fisher_type: Literal["empirical", "true"] = "empirical",
+        module_partition_size: Optional[int] = None,
+        offload_activations_to_cpu: bool = False,
+        layer_collection: str = "top_level",
+        factors_path: Optional[str] = None,
+        overwrite_factors: bool = False,
+        damping_mode: str = "scalar",
+        singular_block_policy: str = "zero",
+    ):
+        defaults = {"scalar": 1e-4, "relative": 0.1}
+        if damping_mode not in defaults:
+            raise ValueError("damping_mode must be either 'scalar' or 'relative'.")
+        self.damping = defaults[damping_mode] if damping is None else damping
+        _validate_kronecker_damping(self.damping, singular_block_policy)
+        super().__init__(model, None)
+        self.train_set = train_dataset
+        self.damping_mode = damping_mode
+        self.fisher_type = fisher_type
+        self.layer_map = LayerParameterMap(model, target_layers, layer_collection)
+        self.factors = _fit_or_load_kronecker(
+            model, self.layer_map, "ekfac", fisher_type, n_ekfac_samples, factors_path, overwrite_factors,
+            lambda: fit_ekfac_factors(
+                model, train_dataset, self.layer_map, n_ekfac_samples, module_partition_size,
+                offload_activations_to_cpu,
+                fisher_type,
+            ),
+        )
+        self.cardinality = self.factors.n_batches
+        inverse = {}
+        corrected = self.factors.Lambda_corrected
+        assert corrected is not None
+        with _without_autocast(model):
+            for info in self.layer_map.layers_info:
+                idx = info.layer_idx
+                spectrum = corrected[idx]
+                block_damping = (self.damping * self.backend.reduce_mean(spectrum)
+                                 if damping_mode == "relative" else self.damping)
+                inverse[idx] = _safe_inverse_eigenvalues(
+                    spectrum, block_damping, max(info.n_out, info.n_in_eff), singular_block_policy, self.backend,
+                )
+        self._operator = _KroneckerBlockOperator(model, self.factors, inverse)
+        self.factors.A.clear()
+        self.factors.G.clear()
+
+    def _compute_ihvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
+        return _kronecker_batch(self._operator, self.model, group_batch, use_gradient)
+
+    def _compute_hvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
+        raise NotImplementedError("EK-FAC does not provide Hessian-vector products.")
+
+
 class IHVPCalculator(Enum):
     """
     Inverse Hessian Vector Product Calculator interface.
@@ -829,6 +1006,8 @@ class IHVPCalculator(Enum):
     Exact = ExactIHVP
     Cgd = ConjugateGradientDescentIHVP
     Lissa = LissaIHVP
+    Kfac = KfacIHVP
+    Ekfac = EkfacIHVP
 
     @staticmethod
     def from_string(ihvp_calculator: str) -> 'IHVPCalculator':
@@ -846,11 +1025,6 @@ class IHVPCalculator(Enum):
         ivhp_calculator
             IHVPCalculator object.
         """
-        assert ihvp_calculator in ['exact', 'cgd', 'lissa'], "Only 'exact', 'lissa' and 'cgd' inverse hessian " \
-                                                             "vector product calculators are supported."
-        if ihvp_calculator == 'exact':
-            return IHVPCalculator.Exact
-        if ihvp_calculator == 'lissa':
-            return IHVPCalculator.Lissa
-
-        return IHVPCalculator.Cgd
+        calculators = {method.name.lower(): method for method in IHVPCalculator}
+        assert ihvp_calculator in calculators, f"Supported inverse Hessian calculators: {', '.join(calculators)}."
+        return calculators[ihvp_calculator]

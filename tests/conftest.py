@@ -83,6 +83,7 @@ _TENSORFLOW_PATTERNS = [
     "common/test_inf_abstract.py",
     "common/test_model_wrapper.py",
     "common/test_backend_tensorflow.py",
+    "common/test_kfac_ihvp.py",
     # Influence tests
     "influence/test_first_order_influence_calculator.py",
     "influence/test_second_order_influence.py",
@@ -142,6 +143,7 @@ def pytest_ignore_collect(collection_path, config):
             "test_ihvp.py", "test_ihvp_factory.py",
             "test_inf_abstract.py", "test_model_wrapper.py",
             "test_backend_tensorflow.py",
+            "test_kfac_ihvp.py",
             "test_first_order_influence_calculator.py",
             "test_second_order_influence.py",
             "test_arnoldi_influence_calculator.py",

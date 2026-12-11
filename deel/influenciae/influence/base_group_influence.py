@@ -19,7 +19,7 @@ from abc import abstractmethod
 from typing import Optional, Union
 
 from ..common import InfluenceModel
-from ..common import InverseHessianVectorProduct, IHVPCalculator
+from ..common import InverseHessianVectorProduct, InverseHessianVectorProductFactory, IHVPCalculator
 from ..common import BaseBackend
 
 from ..types import DatasetLike, Tensor
@@ -66,7 +66,8 @@ class BaseGroupInfluenceCalculator:
             self,
             model: InfluenceModel,
             dataset: DatasetLike,
-            ihvp_calculator: Union[str, InverseHessianVectorProduct, IHVPCalculator] = 'exact',
+            ihvp_calculator: Union[str, InverseHessianVectorProduct, InverseHessianVectorProductFactory,
+                                   IHVPCalculator] = 'exact',
             n_samples_for_hessian: Optional[int] = None,
             shuffle_buffer_size: Optional[int] = 10000
     ):
@@ -95,6 +96,8 @@ class BaseGroupInfluenceCalculator:
             self.ihvp_calculator = self._build_ihvp(ihvp_calculator)
         elif isinstance(ihvp_calculator, InverseHessianVectorProduct):
             self.ihvp_calculator = ihvp_calculator
+        elif isinstance(ihvp_calculator, InverseHessianVectorProductFactory):
+            self.ihvp_calculator = ihvp_calculator.build(model, self.train_set)
         else:
             raise ValueError("Unsupported ihvp_calculator argument type.")
 
@@ -108,7 +111,7 @@ class BaseGroupInfluenceCalculator:
 
     def _build_ihvp(self, ihvp_calculator: IHVPCalculator) -> InverseHessianVectorProduct:
         """Instantiate IHVP calculators from enum values."""
-        if ihvp_calculator is IHVPCalculator.Exact:
+        if ihvp_calculator in (IHVPCalculator.Exact, IHVPCalculator.Kfac, IHVPCalculator.Ekfac):
             return ihvp_calculator.value(self.model, self.train_set)
 
         extractor_layer = self._resolve_extractor_layer()

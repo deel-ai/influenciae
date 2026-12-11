@@ -152,6 +152,12 @@ class TensorFlowBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         """Return whether a layer is a Dense layer."""
         return isinstance(layer, tf.keras.layers.Dense)
 
+    def is_conv2d_layer(self, layer: tf.keras.layers.Layer) -> bool:
+        return isinstance(layer, tf.keras.layers.Conv2D)
+
+    def get_layer_weight_and_bias(self, layer: tf.keras.layers.Layer) -> Tuple[Any, Optional[Any]]:
+        return layer.kernel, getattr(layer, "bias", None)
+
     def layer_has_bias(self, layer: tf.keras.layers.Layer) -> bool:
         """Return whether a layer uses a bias term."""
         return bool(getattr(layer, 'use_bias', False))
@@ -447,6 +453,23 @@ class TensorFlowBackend(BaseBackend):  # pylint: disable=too-many-public-methods
             f'{[layer.name for layer in model.layers]}.'
         )
 
+    def get_named_layers(
+        self, model: tf.keras.Model, recursive: bool = False,
+    ) -> List[Tuple[str, tf.keras.layers.Layer]]:
+        if not recursive:
+            return [(layer.name, layer) for layer in model.layers]
+
+        def layer_paths(container: tf.keras.layers.Layer, prefix: str = "") -> Any:
+            for layer in getattr(container, "layers", ()):
+                path = f"{prefix}{layer.name}"
+                yield id(layer), path
+                yield from layer_paths(layer, f"{path}.")
+
+        paths = dict(layer_paths(model))
+        # Keras also tracks sublayers of custom Layer classes that have no public `layers`.
+        layers = model._flatten_layers(include_self=False, recursive=True)  # pylint: disable=protected-access
+        return [(paths.get(id(layer), layer.name), layer) for layer in layers]
+
     def get_layers(self, model: tf.keras.Model) -> List[tf.keras.layers.Layer]:
         """Get all layers from a model."""
         return model.layers
@@ -709,6 +732,20 @@ class TensorFlowBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         """Get the dtype of a tensor."""
         return tensor.dtype
 
+    def to_cpu(self, tensor: tf.Tensor) -> tf.Tensor:
+        with tf.device("/CPU:0"):
+            return tf.identity(tensor)
+
+    def to_device(self, tensor: tf.Tensor, reference: tf.Tensor) -> tf.Tensor:
+        with tf.device(reference.device or None):
+            return tf.identity(tensor)
+
+    def eigh(self, tensor: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
+        return tf.linalg.eigh(tensor)
+
+    def float64_dtype(self) -> Any:
+        return tf.float64
+
     def float32_dtype(self) -> Any:
         """Return the float32 dtype for the framework."""
         return tf.float32
@@ -769,6 +806,7 @@ class TensorFlowBackend(BaseBackend):  # pylint: disable=too-many-public-methods
                     tape_inner.watch(watched_weights)
                     predictions = model(batch[0])
                     loss = loss_function(batch[1], predictions)
+                    loss = self.ensure_per_sample_loss(loss)
                 grads = tape_inner.jacobian(loss, watched_weights)
                 self._raise_if_disconnected('compute_hessian (inner jacobian)', grads, watched_weights)
                 grads = [tf.reshape(g, (batch_size, -1)) for g in grads]

@@ -9,14 +9,16 @@ the objects necessary for computing the different (I)HVPs in second order influe
 functions.
 """
 from abc import abstractmethod
-from typing import Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from .model_wrappers import InfluenceModel
 from .inverse_hessian_vector_product import (
     InverseHessianVectorProduct,
     ExactIHVP,
     ConjugateGradientDescentIHVP,
-    LissaIHVP
+    EkfacIHVP,
+    LissaIHVP,
+    KfacIHVP,
 )
 
 from ..types import DatasetLike, Model
@@ -46,6 +48,72 @@ class InverseHessianVectorProductFactory:
             An instance of an InverseHessianVectorProduct class.
         """
         raise NotImplementedError()
+
+
+class KfacIHVPFactory(InverseHessianVectorProductFactory):
+    """Store configuration for fitting a K-FAC inverse on a model and dataset."""
+
+    def __init__(
+        self,
+        damping: float = 1e-4,
+        target_layers: Optional[List[int]] = None,
+        fisher_type: Literal["empirical", "true"] = "empirical",
+        module_partition_size: Optional[int] = None,
+        offload_activations_to_cpu: bool = False,
+        layer_collection: str = "top_level",
+        factors_path: Optional[str] = None,
+        overwrite_factors: bool = False,
+        singular_block_policy: str = "zero",
+    ):
+        self._options: Dict[str, Any] = {
+            "damping": damping,
+            "target_layers": target_layers,
+            "fisher_type": fisher_type,
+            "module_partition_size": module_partition_size,
+            "offload_activations_to_cpu": offload_activations_to_cpu,
+            "layer_collection": layer_collection,
+            "factors_path": factors_path,
+            "overwrite_factors": overwrite_factors,
+            "singular_block_policy": singular_block_policy,
+        }
+
+    def build(self, model_influence: InfluenceModel, dataset: DatasetLike) -> KfacIHVP:
+        return KfacIHVP(model_influence, dataset, **self._options)
+
+
+class EkfacIHVPFactory(InverseHessianVectorProductFactory):
+    """Store configuration for fitting an EK-FAC inverse on a model and dataset."""
+
+    def __init__(
+        self,
+        damping: Optional[float] = None,
+        target_layers: Optional[List[int]] = None,
+        n_ekfac_samples: Optional[int] = None,
+        fisher_type: Literal["empirical", "true"] = "empirical",
+        module_partition_size: Optional[int] = None,
+        offload_activations_to_cpu: bool = False,
+        layer_collection: str = "top_level",
+        factors_path: Optional[str] = None,
+        overwrite_factors: bool = False,
+        damping_mode: str = "scalar",
+        singular_block_policy: str = "zero",
+    ):
+        self._options: Dict[str, Any] = {
+            "damping": damping,
+            "target_layers": target_layers,
+            "n_ekfac_samples": n_ekfac_samples,
+            "fisher_type": fisher_type,
+            "module_partition_size": module_partition_size,
+            "offload_activations_to_cpu": offload_activations_to_cpu,
+            "layer_collection": layer_collection,
+            "factors_path": factors_path,
+            "overwrite_factors": overwrite_factors,
+            "damping_mode": damping_mode,
+            "singular_block_policy": singular_block_policy,
+        }
+
+    def build(self, model_influence: InfluenceModel, dataset: DatasetLike) -> EkfacIHVP:
+        return EkfacIHVP(model_influence, dataset, **self._options)
 
 
 class ExactIHVPFactory(InverseHessianVectorProductFactory):
