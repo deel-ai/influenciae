@@ -1718,3 +1718,164 @@ def test_traced_tf_function_raises_capture_error_vs_zero_grad_tf():
         4.0 * np.eye(eager_inf.nb_params),
         atol=1e-12,
     )
+
+
+def test_tf_categorical_true_fisher_scale_invariance_axis_ignore_class_and_bce():
+    """Verify TF categorical scale-invariance, axis=1 logits, ignore_class, BCE, and EK-FAC true Fisher."""
+    from tensorflow.keras.losses import (
+        BinaryCrossentropy,
+        CategoricalCrossentropy,
+        SparseCategoricalCrossentropy,
+    )
+
+    # 1. Scale-invariance for CategoricalCrossentropy(from_logits=False): [0.2*w, 0.3*w] has 0 Fisher along w
+    tf.random.set_seed(260)
+    inp_s = Input(shape=(1,), dtype=tf.float64)
+    scale_dense = Dense(1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)
+    scaled_probs = tf.keras.layers.Lambda(
+        lambda z: z * tf.constant([[0.2, 0.3]], dtype=tf.float64),
+        dtype=tf.float64,
+    )(scale_dense(inp_s))
+    scale_model = tf.keras.Model(inputs=inp_s, outputs=scaled_probs)
+    x_s = tf.ones((8, 1), dtype=tf.float64)
+    y_s = tf.constant([[1.0, 0.0]] * 8, dtype=tf.float64)
+    ds_s = tf.data.Dataset.from_tensor_slices((x_s, y_s)).batch(4)
+    inf_s = InfluenceModel(
+        scale_model,
+        start_layer=0,
+        last_layer=-1,
+        loss_function=CategoricalCrossentropy(from_logits=False, reduction=Reduction.NONE),
+    )
+    ek_s = EkfacIHVP(inf_s, ds_s, damping=0.25, fisher_type="true")
+    s_idx = ek_s.layer_map.layers_info[0].layer_idx
+    np.testing.assert_allclose(ek_s.factors.G[s_idx].numpy(), np.zeros((1, 1)), atol=1e-12)
+    np.testing.assert_allclose(ek_s.factors.Lambda_corrected[s_idx].numpy(), np.zeros((1,)), atol=1e-12)
+
+    # 2. Channels-first axis=1 categorical logits must match enumerated categorical Fisher
+    tf.random.set_seed(261)
+    inp_ax = Input(shape=(2, 3), dtype=tf.float64)
+    ax_dense = Dense(3, use_bias=True, dtype=tf.float64)
+    # (B, T=2, C=3) -> transpose to (B, C=3, T=2) so class axis is 1
+    out_ax = tf.keras.layers.Permute((2, 1), dtype=tf.float64)(ax_dense(inp_ax))
+    ax_model = tf.keras.Model(inputs=inp_ax, outputs=out_ax)
+
+    x_base = tf.random.normal((2, 2, 3), dtype=tf.float64)
+    x_rep = tf.tile(x_base, [1000, 1, 1])
+    y_rep = tf.one_hot(tf.zeros((2000, 2), dtype=tf.int32), depth=3, axis=1, dtype=tf.float64)
+    ds_ax = tf.data.Dataset.from_tensor_slices((x_rep, y_rep)).batch(500)
+    inf_ax = InfluenceModel(
+        ax_model,
+        start_layer=0,
+        last_layer=-1,
+        loss_function=CategoricalCrossentropy(from_logits=True, axis=1, reduction=Reduction.NONE),
+    )
+    kfac_ax = KfacIHVP(inf_ax, ds_ax, damping=1e-3, fisher_type="true")
+    ax_idx = kfac_ax.layer_map.layers_info[0].layer_idx
+    logits_base = ax_dense(x_base).numpy()  # (2, 2, 3)
+    probs_base = tf.nn.softmax(logits_base, axis=-1).numpy()
+    # K-FAC-expand sums over T=2 positions per example and averages over examples
+    G_exact_ax = np.mean(
+        [sum(np.diag(p) - np.outer(p, p) for p in sample_probs) for sample_probs in probs_base],
+        axis=0,
+    )
+    np.testing.assert_allclose(kfac_ax.factors.G[ax_idx].numpy(), G_exact_ax, atol=0.06)
+
+    # 3. TF ignore_class (including trailing singleton y_true) on SparseCategoricalCrossentropy
+    tf.random.set_seed(262)
+    seq_dense = Dense(3, use_bias=True, dtype=tf.float64)
+    seq_model = Sequential([Input(shape=(4, 2), dtype=tf.float64), seq_dense])
+    x_seq = tf.random.normal((6, 4, 2), dtype=tf.float64)
+    x_seq_pad = tf.concat([x_seq[:, :2, :], tf.fill((6, 2, 2), tf.cast(50.0, tf.float64))], axis=1)
+    y_prefix = tf.constant([[0, 1], [2, 0], [1, 2], [0, 2], [2, 1], [1, 0]], dtype=tf.int32)
+    y_pad = tf.concat([y_prefix, tf.fill((6, 2), -1)], axis=1)
+    y_pad_singleton = tf.expand_dims(y_pad, axis=-1)
+
+    seq_prefix_model = Sequential([Input(shape=(2, 2), dtype=tf.float64), Dense(3, use_bias=True, dtype=tf.float64)])
+    seq_prefix_model.set_weights(seq_model.get_weights())
+
+    loss_ign = SparseCategoricalCrossentropy(from_logits=True, ignore_class=-1, reduction=Reduction.NONE)
+    inf_seq = InfluenceModel(seq_model, start_layer=0, last_layer=-1, loss_function=loss_ign)
+    inf_prefix = InfluenceModel(seq_prefix_model, start_layer=0, last_layer=-1, loss_function=loss_ign)
+
+    ds_prefix = tf.data.Dataset.from_tensor_slices((x_seq[:, :2, :], y_prefix)).batch(3)
+    ds_pad = tf.data.Dataset.from_tensor_slices((x_seq_pad, y_pad)).batch(3)
+    ds_pad_sing = tf.data.Dataset.from_tensor_slices((x_seq_pad, y_pad_singleton)).batch(3)
+
+    ek_prefix = EkfacIHVP(inf_prefix, ds_prefix, damping=0.1, fisher_type="empirical")
+    ek_pad = EkfacIHVP(inf_seq, ds_pad, damping=0.1, fisher_type="empirical")
+    ek_pad_sing = EkfacIHVP(inf_seq, ds_pad_sing, damping=0.1, fisher_type="empirical")
+    for ek_test in (ek_pad, ek_pad_sing):
+        np.testing.assert_allclose(ek_test.factors.A[0].numpy(), ek_prefix.factors.A[0].numpy(), rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(ek_test.factors.G[0].numpy(), ek_prefix.factors.G[0].numpy(), rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(
+            ek_test.factors.Lambda_corrected[0].numpy(),
+            ek_prefix.factors.Lambda_corrected[0].numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+    # Also verify trailing singleton y_true works under fisher_type="true" (padded tokens stay excluded from A and G)
+    kfac_true_pad_sing = KfacIHVP(inf_seq, ds_pad_sing, damping=0.1, fisher_type="true")
+    np.testing.assert_allclose(
+        kfac_true_pad_sing.factors.A[0].numpy(),
+        ek_prefix.factors.A[0].numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+    # If ignore_class failed to mask the 2 padded positions in true Fisher, trace(G) would be ~2x larger
+    probs_pref = tf.nn.softmax(seq_prefix_model(x_seq[:, :2, :], training=False), axis=-1).numpy()
+    expected_g_pref = np.mean(
+        [sum(np.diag(p) - np.outer(p, p) for p in sp) for sp in probs_pref],
+        axis=0,
+    )
+    assert np.all(np.isfinite(kfac_true_pad_sing.factors.G[0].numpy()))
+    assert np.trace(kfac_true_pad_sing.factors.G[0].numpy()) < 3.0 * np.trace(expected_g_pref) + 1.0
+
+    # 4. BinaryCrossentropy (from_logits=True and False) true Fisher + EK-FAC true Fisher
+    tf.random.set_seed(263)
+    bce_dense = Dense(2, use_bias=True, dtype=tf.float64)
+    bce_logits_model = Sequential([Input(shape=(3,), dtype=tf.float64), bce_dense])
+    x_b_base = tf.random.normal((4, 3), dtype=tf.float64)
+    x_b_rep = tf.tile(x_b_base, [1000, 1])
+    y_b_rep = tf.zeros((4000, 2), dtype=tf.float64)
+    ds_bce = tf.data.Dataset.from_tensor_slices((x_b_rep, y_b_rep)).batch(500)
+
+    inf_bce_logits = InfluenceModel(
+        bce_logits_model,
+        start_layer=0,
+        last_layer=-1,
+        loss_function=BinaryCrossentropy(from_logits=True, reduction=Reduction.NONE),
+    )
+    kfac_bce_logits = KfacIHVP(inf_bce_logits, ds_bce, damping=1e-3, fisher_type="true")
+    p_b = tf.math.sigmoid(bce_logits_model(x_b_base, training=False)).numpy()
+    expected_bce_g = np.diag(np.mean(p_b * (1.0 - p_b), axis=0))
+    np.testing.assert_allclose(kfac_bce_logits.factors.G[0].numpy(), expected_bce_g, atol=0.03)
+
+    tf.random.set_seed(264)
+    bce_probs_model = Sequential([
+        Input(shape=(3,), dtype=tf.float64),
+        Dense(2, activation="sigmoid", use_bias=True, dtype=tf.float64),
+    ])
+    bce_probs_model.set_weights(bce_logits_model.get_weights())
+    inf_bce_probs = InfluenceModel(
+        bce_probs_model,
+        start_layer=0,
+        last_layer=-1,
+        loss_function=BinaryCrossentropy(from_logits=False, reduction=Reduction.NONE),
+    )
+    kfac_bce_probs = KfacIHVP(inf_bce_probs, ds_bce, damping=1e-3, fisher_type="true")
+    np.testing.assert_allclose(kfac_bce_probs.factors.G[0].numpy(), expected_bce_g, atol=0.03)
+
+    # EK-FAC with fisher_type='true' on Gaussian regression
+    tf.random.set_seed(265)
+    reg_model = Sequential([Input(shape=(2,), dtype=tf.float64), Dense(1, use_bias=False, dtype=tf.float64)])
+    x_g = tf.tile(tf.constant([[1.0, 0.0], [0.0, 2.0]], dtype=tf.float64), [4000, 1])
+    y_g = tf.zeros((8000, 1), dtype=tf.float64)
+    ds_g = tf.data.Dataset.from_tensor_slices((x_g, y_g)).batch(1000)
+    inf_g = InfluenceModel(reg_model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+    ek_true = EkfacIHVP(inf_g, ds_g, damping=1e-3, fisher_type="true")
+    np.testing.assert_allclose(
+        np.sort(ek_true.factors.Lambda_corrected[0].numpy()),
+        np.array([0.5, 2.0]),
+        atol=0.2,
+    )

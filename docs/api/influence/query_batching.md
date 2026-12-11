@@ -40,8 +40,8 @@ Iterative methods (`ConjugateGradientDescentIHVP`, `LissaIHVP`) keep the train-s
   positions are paired per invocation. K-FAC uses K-FAC-expand scaling (`A_l` averaged over active
   positions, `G_l` summed over active positions per example and averaged over examples); EK-FAC
   forms the per-example gradient matrix $M_s = \sum_{c,t} \delta_{s,c,t} a_{s,c,t}^{\mathsf T}$
-  across all positions and calls before rotating and squaring. Masked positions (`sample_weight == 0`
-  or `ignore_index`) are excluded from active counts and activation
+  across all positions and calls before rotating and squaring. Masked positions (`sample_weight == 0`,
+  `ignore_index`, or TensorFlow `ignore_class`) are excluded from active counts and activation
   moments without re-masking backpropagated layer derivatives.
 - **Boundary contracts:**
   - *Sequence / token inputs:* Pass 3-D `(B, T, D)` inputs to sequence layers so per-example

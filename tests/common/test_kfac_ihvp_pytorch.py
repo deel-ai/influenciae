@@ -1591,6 +1591,51 @@ def test_per_output_2d_weights_and_conv2d_mask_guard_pytorch():
     np.testing.assert_allclose(kfac_conv.factors.A[0].numpy(), np.array([[7.5]]), atol=1e-12)
 
 
+def test_true_fisher_bce_and_ekfac_pytorch():
+    """Verify BCEWithLogitsLoss, BCELoss, and EK-FAC with fisher_type='true' on PyTorch."""
+    # 1. BCEWithLogitsLoss true Fisher: G -> E[p(1-p)]
+    torch.manual_seed(210)
+    lin_logits = nn.Linear(3, 2, bias=True, dtype=torch.float64)
+    model_logits = nn.Sequential(lin_logits)
+    x_base = torch.randn(4, 3, dtype=torch.float64)
+    x_rep = x_base.repeat(1000, 1)
+    y_rep = torch.zeros(4000, 2, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x_rep, y_rep), batch_size=500, shuffle=False)
+    inf_logits = InfluenceModel(
+        model_logits, start_layer=0, last_layer=-1, loss_function=nn.BCEWithLogitsLoss(reduction="none")
+    )
+    kfac_bce = KfacIHVP(inf_logits, loader, damping=1e-3, fisher_type="true")
+    with torch.no_grad():
+        p = torch.sigmoid(lin_logits(x_base)).numpy()
+    expected_g_diag = np.mean(p * (1.0 - p), axis=0)
+    np.testing.assert_allclose(kfac_bce.factors.G[0].numpy(), np.diag(expected_g_diag), atol=0.03)
+
+    # 2. BCELoss (with Sigmoid output) true Fisher: G at pre-sigmoid Linear also -> E[p(1-p)]
+    torch.manual_seed(211)
+    model_probs = nn.Sequential(lin_logits, nn.Sigmoid())
+    inf_probs = InfluenceModel(
+        model_probs, start_layer=0, last_layer=-1, loss_function=nn.BCELoss(reduction="none")
+    )
+    kfac_bce_probs = KfacIHVP(inf_probs, loader, damping=1e-3, fisher_type="true")
+    np.testing.assert_allclose(kfac_bce_probs.factors.G[0].numpy(), np.diag(expected_g_diag), atol=0.03)
+
+    # 3. EK-FAC with fisher_type='true' on Gaussian regression matches exact E[(g_i a_j)^2]
+    torch.manual_seed(212)
+    lin_g = nn.Linear(2, 1, bias=False, dtype=torch.float64)
+    model_g = nn.Sequential(lin_g)
+    x_g = torch.tensor([[1.0, 0.0], [0.0, 2.0]], dtype=torch.float64).repeat(4000, 1)
+    y_g = torch.zeros(8000, 1, dtype=torch.float64)
+    loader_g = DataLoader(TensorDataset(x_g, y_g), batch_size=1000, shuffle=False)
+    inf_g = InfluenceModel(model_g, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    ek_true = EkfacIHVP(inf_g, loader_g, damping=1e-3, fisher_type="true")
+    # True Fisher for Gaussian NLL: E[(eps * a)^2] = E[a^2] = [0.5, 2.0] (eigenvalues sorted ascending)
+    np.testing.assert_allclose(
+        np.sort(ek_true.factors.Lambda_corrected[0].numpy()),
+        np.array([0.5, 2.0]),
+        atol=0.2,
+    )
+
+
 def test_pytorch_capture_hygiene_grads_eval_hooks_and_retention():
     """Verify caller .grad preservation, eval() enforcement, inplace ReLU, hook cleanup, and batch-count retention."""
     import gc

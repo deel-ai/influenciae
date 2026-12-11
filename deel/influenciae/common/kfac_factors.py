@@ -1276,10 +1276,21 @@ class KroneckerFactors:
 
     def _broadcast_weights_to_loss_tensorflow(self, loss_tensor: Any, weights: Any) -> Any:
         """Broadcast non-negative sample/position weights to match *loss_tensor*."""
-        import tensorflow as tf
+        import tensorflow as tf  # pylint: disable=import-outside-toplevel
 
         w = tf.cast(weights, loss_tensor.dtype)
-        while w.shape.rank is not None and loss_tensor.shape.rank is not None and w.shape.rank < loss_tensor.shape.rank:
+        while (
+            w.shape.rank is not None
+            and loss_tensor.shape.rank is not None
+            and w.shape.rank > loss_tensor.shape.rank
+            and w.shape[-1] == 1
+        ):
+            w = tf.squeeze(w, axis=-1)
+        while (
+            w.shape.rank is not None
+            and loss_tensor.shape.rank is not None
+            and w.shape.rank < loss_tensor.shape.rank
+        ):
             w = tf.expand_dims(w, axis=-1)
         return w
 
@@ -1410,6 +1421,32 @@ class KroneckerFactors:
                 (batch_size, *pos_shape, 1),
             ):
                 pos_w_tf = tf.reshape(sw, (batch_size, n_positions))
+
+        if isinstance(loss_function, tf.keras.losses.SparseCategoricalCrossentropy) and y_true is not None:
+            ignore_class = _keras_loss_option(loss_function, "ignore_class", None)
+            if ignore_class is not None:
+                yt = y_true
+                yt_shape = tuple(int(d) for d in tf.shape(yt).numpy())
+                if len(yt_shape) > 1 and yt_shape[-1] == 1:
+                    yt = tf.squeeze(yt, axis=-1)
+                    yt_shape = yt_shape[:-1]
+                active_tf: Optional[tf.Tensor] = None
+                if yt_shape == (batch_size,):
+                    active_tf = tf.broadcast_to(
+                        tf.expand_dims(
+                            tf.cast(tf.not_equal(yt, tf.cast(ignore_class, yt.dtype)), dtype),
+                            axis=1,
+                        ),
+                        (batch_size, n_positions),
+                    )
+                elif pos_shape and yt_shape == (batch_size, *pos_shape):
+                    active_tf = tf.reshape(
+                        tf.cast(tf.not_equal(yt, tf.cast(ignore_class, yt.dtype)), dtype),
+                        (batch_size, n_positions),
+                    )
+                if active_tf is not None:
+                    pos_w_tf = active_tf if pos_w_tf is None else (pos_w_tf * active_tf)
+
         return pos_w_tf
 
     def _build_position_weights_for_invocation(
@@ -1528,36 +1565,85 @@ class KroneckerFactors:
             (tf.keras.losses.CategoricalCrossentropy, tf.keras.losses.SparseCategoricalCrossentropy),
         ):
             from_logits = bool(_keras_loss_option(loss_function, "from_logits", False))
-            n_classes = tf.shape(detached_preds)[-1]
-            pred_prefix_shape = tf.shape(detached_preds)[:-1]
+            raw_axis = _keras_loss_option(loss_function, "axis", -1)
+            axis = -1 if raw_axis is None else int(raw_axis)
+            rank = predictions.shape.rank
+            if rank is None:
+                rank = int(tf.rank(predictions).numpy())
+            if rank < 2:
+                raise ValueError(
+                    f"{type(loss_function).__name__} expects predictions with at least 2 dims, "
+                    f"got rank {rank}."
+                )
+            norm_axis = axis if axis >= 0 else rank + axis
+            if norm_axis < 0 or norm_axis >= rank:
+                raise ValueError(
+                    f"Invalid class axis={axis} for predictions of rank {rank}."
+                )
+            if norm_axis != rank - 1:
+                perm = [dim for dim in range(rank) if dim != norm_axis] + [norm_axis]
+                preds_last = tf.transpose(predictions, perm=perm)
+            else:
+                preds_last = predictions
+
+            detached_preds_last = tf.stop_gradient(preds_last)
+            n_classes = tf.shape(detached_preds_last)[-1]
+            pred_prefix_shape = tf.shape(detached_preds_last)[:-1]
             if from_logits:
-                logits_flat = tf.reshape(detached_preds, (-1, n_classes))
+                logits_flat = tf.reshape(detached_preds_last, (-1, n_classes))
                 sampled_flat = tf.squeeze(tf.random.categorical(logits_flat, 1), axis=-1)
                 sampled_idx = tf.reshape(sampled_flat, pred_prefix_shape)
                 per_elem_nll = tf.nn.sparse_softmax_cross_entropy_with_logits(
                     labels=tf.cast(sampled_idx, tf.int32),
-                    logits=predictions,
+                    logits=preds_last,
                 )
             else:
-                probs = detached_preds / tf.maximum(
-                    tf.reduce_sum(detached_preds, axis=-1, keepdims=True),
-                    tf.cast(1e-12, detached_preds.dtype),
+                norm_preds = preds_last / tf.maximum(
+                    tf.reduce_sum(preds_last, axis=-1, keepdims=True),
+                    tf.cast(1e-12, preds_last.dtype),
                 )
-                probs = tf.clip_by_value(probs, tf.cast(1e-12, probs.dtype), tf.cast(1.0, probs.dtype))
+                probs = tf.stop_gradient(norm_preds)
+                probs = tf.clip_by_value(
+                    probs,
+                    tf.cast(1e-12, probs.dtype),
+                    tf.cast(1.0, probs.dtype),
+                )
                 probs_flat = tf.reshape(probs, (-1, n_classes))
                 sampled_flat = tf.squeeze(tf.random.categorical(tf.math.log(probs_flat), 1), axis=-1)
                 sampled_idx = tf.reshape(sampled_flat, pred_prefix_shape)
-                sampled_oh = tf.one_hot(tf.cast(sampled_idx, tf.int32), depth=n_classes, dtype=predictions.dtype)
+                sampled_oh = tf.one_hot(
+                    tf.cast(sampled_idx, tf.int32),
+                    depth=n_classes,
+                    dtype=preds_last.dtype,
+                )
                 clipped_preds = tf.clip_by_value(
-                    predictions,
-                    tf.cast(1e-7, predictions.dtype),
-                    tf.cast(1.0 - 1e-7, predictions.dtype),
+                    norm_preds,
+                    tf.cast(1e-7, preds_last.dtype),
+                    tf.cast(1.0 - 1e-7, preds_last.dtype),
                 )
                 per_elem_nll = -tf.reduce_sum(sampled_oh * tf.math.log(clipped_preds), axis=-1)
+
             ignore_class = _keras_loss_option(loss_function, "ignore_class", None)
-            if ignore_class is not None and y_true is not None and y_true.dtype.is_integer:
-                if y_true.shape.rank == per_elem_nll.shape.rank:
-                    mask = tf.cast(tf.not_equal(y_true, tf.cast(ignore_class, y_true.dtype)), per_elem_nll.dtype)
+            if (
+                isinstance(loss_function, tf.keras.losses.SparseCategoricalCrossentropy)
+                and ignore_class is not None
+                and y_true is not None
+            ):
+                yt = y_true
+                yt_rank = yt.shape.rank
+                nll_rank = per_elem_nll.shape.rank
+                if yt_rank is not None and nll_rank is not None and yt_rank == nll_rank + 1:
+                    trailing_dim = yt.shape[-1]
+                    if trailing_dim == 1 or (
+                        trailing_dim is None and int(tf.shape(yt)[-1].numpy()) == 1
+                    ):
+                        yt = tf.squeeze(yt, axis=-1)
+                        yt_rank = nll_rank
+                if yt_rank == nll_rank:
+                    mask = tf.cast(
+                        tf.not_equal(yt, tf.cast(ignore_class, yt.dtype)),
+                        per_elem_nll.dtype,
+                    )
                     per_elem_nll = per_elem_nll * mask
         elif isinstance(loss_function, tf.keras.losses.BinaryCrossentropy):
             from_logits = bool(_keras_loss_option(loss_function, "from_logits", False))
