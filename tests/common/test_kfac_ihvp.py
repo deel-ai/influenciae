@@ -1879,3 +1879,94 @@ def test_tf_categorical_true_fisher_scale_invariance_axis_ignore_class_and_bce()
         np.array([0.5, 2.0]),
         atol=0.2,
     )
+
+
+def test_exact_n_ekfac_samples_invariance_across_batch_sizes_tf():
+    """n_ekfac_samples=1 must produce identical results for batch_size=1, batch_size=2, and partitioned modules."""
+    model = _make_simple_mlp_with_bias(seed=280)
+    loss_fn = MeanSquaredError(reduction=Reduction.NONE)
+    x = tf.constant(
+        [
+            [1.0, 0.5, -0.2, 0.3],
+            [10.0, -8.0, 6.0, -4.0],
+            [-3.0, 2.0, 1.0, -1.0],
+            [0.2, -0.4, 0.6, -0.8],
+        ],
+        dtype=tf.float64,
+    )
+    y = tf.constant([[1.0, -1.0], [20.0, -15.0], [2.0, 3.0], [-1.0, 0.5]], dtype=tf.float64)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ds_bs1 = tf.data.Dataset.from_tensor_slices((x, y)).batch(1)
+    ds_bs2 = tf.data.Dataset.from_tensor_slices((x, y)).batch(2)
+
+    ek_bs1 = EkfacIHVP(inf_model, ds_bs1, damping=0.1, n_ekfac_samples=1)
+    ek_bs2 = EkfacIHVP(inf_model, ds_bs2, damping=0.1, n_ekfac_samples=1)
+    ek_bs2_mp1 = EkfacIHVP(inf_model, ds_bs2, damping=0.1, n_ekfac_samples=1, module_partition_size=1)
+
+    kfac_full = KfacIHVP(inf_model, ds_bs2, damping=0.1)
+    for info in ek_bs1.layer_map.layers_info:
+        idx = info.layer_idx
+        np.testing.assert_allclose(ek_bs1.factors.A[idx].numpy(), kfac_full.factors.A[idx].numpy(), rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(ek_bs2.factors.A[idx].numpy(), kfac_full.factors.A[idx].numpy(), rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(
+            ek_bs1.factors.Lambda_corrected[idx].numpy(),
+            ek_bs2.factors.Lambda_corrected[idx].numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            ek_bs1.factors.Lambda_corrected[idx].numpy(),
+            ek_bs2_mp1.factors.Lambda_corrected[idx].numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+    first_grads = _direct_weighted_per_example_grads_tf(model, inf_model.weights, loss_fn, x[:1], y[:1])[0]
+    for pos, info in enumerate(ek_bs1.layer_map.layers_info):
+        idx = info.layer_idx
+        dk = first_grads[2 * pos]
+        db = first_grads[2 * pos + 1]
+        m_first = np.concatenate([dk, db[None, :]], axis=0).T
+        q_a = ek_bs1.factors.Q_A[idx].numpy()
+        q_g = ek_bs1.factors.Q_G[idx].numpy()
+        expected_lam = ((q_g.T @ m_first @ q_a) ** 2).reshape(-1)
+        np.testing.assert_allclose(
+            ek_bs2.factors.Lambda_corrected[idx].numpy(),
+            expected_lam,
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+
+def test_ekfac_correction_prefix_can_skip_a_fitted_layer_tf(tmp_path):
+    class ConditionalModel(tf.keras.Model):
+        def __init__(self):
+            super().__init__(dtype=tf.float64)
+            self.base = Dense(1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)
+            self.branch = Dense(1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)
+
+        def call(self, inputs):
+            output = self.base(inputs)
+            if inputs[0, 0] > 0:
+                output = output + self.branch(inputs)
+            return output
+
+    model = ConditionalModel()
+    inputs = tf.constant([[-1.0], [1.0], [2.0]], dtype=tf.float64)
+    model(inputs[1:2])
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+    dataset = tf.data.Dataset.from_tensor_slices((inputs, tf.zeros_like(inputs))).batch(1)
+
+    for sample_limit, expected_diagonal in ((1, 0.0), (2, 8.0)):
+        ihvp = EkfacIHVP(
+            inf_model, dataset, damping=0.25, n_ekfac_samples=sample_limit,
+            module_partition_size=1, data_partition_size=1,
+            accumulator_offload_mode="disk", accumulator_offload_dir=str(tmp_path),
+        )
+        branch_idx = next(info.layer_idx for info in ihvp.layer_map.layers_info if info.layer is model.branch)
+        assert branch_idx in ihvp.factors.A
+        np.testing.assert_allclose(ihvp.factors.Lambda_corrected[branch_idx].numpy(), [expected_diagonal])
+        if sample_limit == 1:
+            branch_only = tf.constant([[0.0, 1.0]], dtype=tf.float64)
+            np.testing.assert_allclose(ihvp.precondition_gradient(branch_only).numpy(), [[0.0], [4.0]])

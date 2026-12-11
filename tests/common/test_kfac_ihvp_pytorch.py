@@ -1636,6 +1636,102 @@ def test_true_fisher_bce_and_ekfac_pytorch():
     )
 
 
+def test_exact_n_ekfac_samples_invariance_across_batch_sizes_pytorch():
+    """n_ekfac_samples=1 must produce identical results for batch_size=1, batch_size=2, and partitioned modules."""
+    torch.manual_seed(230)
+    model = _make_simple_mlp_with_bias(seed=230)
+    loss_fn = nn.MSELoss(reduction="none")
+    x = torch.tensor(
+        [
+            [1.0, 0.5, -0.2, 0.3],
+            [10.0, -8.0, 6.0, -4.0],
+            [-3.0, 2.0, 1.0, -1.0],
+            [0.2, -0.4, 0.6, -0.8],
+        ],
+        dtype=torch.float64,
+    )
+    y = torch.tensor([[1.0, -1.0], [20.0, -15.0], [2.0, 3.0], [-1.0, 0.5]], dtype=torch.float64)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    loader_bs1 = DataLoader(TensorDataset(x, y), batch_size=1, shuffle=False)
+    loader_bs2 = DataLoader(TensorDataset(x, y), batch_size=2, shuffle=False)
+
+    ek_bs1 = EkfacIHVP(inf_model, loader_bs1, damping=0.1, n_ekfac_samples=1)
+    ek_bs2 = EkfacIHVP(inf_model, loader_bs2, damping=0.1, n_ekfac_samples=1)
+    ek_bs2_mp1 = EkfacIHVP(
+        inf_model, loader_bs2, damping=0.1, n_ekfac_samples=1, module_partition_size=1
+    )
+
+    # K-FAC basis still uses the full 4-sample fitting set
+    kfac_full = KfacIHVP(inf_model, loader_bs2, damping=0.1)
+    for info in ek_bs1.layer_map.layers_info:
+        idx = info.layer_idx
+        np.testing.assert_allclose(ek_bs1.factors.A[idx].numpy(), kfac_full.factors.A[idx].numpy(), rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(ek_bs2.factors.A[idx].numpy(), kfac_full.factors.A[idx].numpy(), rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(
+            ek_bs1.factors.Lambda_corrected[idx].numpy(),
+            ek_bs2.factors.Lambda_corrected[idx].numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            ek_bs1.factors.Lambda_corrected[idx].numpy(),
+            ek_bs2_mp1.factors.Lambda_corrected[idx].numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+    # Verify against direct first-example gradient oracle
+    first_grads = _direct_weighted_per_example_grads_pytorch(
+        model, inf_model.weights, loss_fn, x[:1], y[:1]
+    )[0]
+    for pos, info in enumerate(ek_bs1.layer_map.layers_info):
+        idx = info.layer_idx
+        dw = first_grads[2 * pos]
+        db = first_grads[2 * pos + 1]
+        m_first = np.concatenate([dw, db[:, None]], axis=1)
+        q_a = ek_bs1.factors.Q_A[idx].numpy()
+        q_g = ek_bs1.factors.Q_G[idx].numpy()
+        expected_lam = ((q_g.T @ m_first @ q_a) ** 2).reshape(-1)
+        np.testing.assert_allclose(
+            ek_bs2.factors.Lambda_corrected[idx].numpy(),
+            expected_lam,
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+
+def test_ekfac_correction_prefix_can_skip_a_fitted_layer_pytorch():
+    class ConditionalModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.base = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+            self.branch = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+            with torch.no_grad():
+                self.base.weight.fill_(1)
+                self.branch.weight.fill_(1)
+
+        def forward(self, inputs):
+            output = self.base(inputs)
+            if inputs[0, 0] > 0:
+                output = output + self.branch(inputs)
+            return output
+
+    model = ConditionalModel()
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    inputs = torch.tensor([[-1.0], [1.0], [2.0]], dtype=torch.float64)
+    loader = DataLoader(TensorDataset(inputs, torch.zeros_like(inputs)), batch_size=1)
+
+    for sample_limit, expected_diagonal in ((1, 0.0), (2, 8.0)):
+        ihvp = EkfacIHVP(inf_model, loader, damping=0.25, n_ekfac_samples=sample_limit, module_partition_size=1)
+        branch_idx = next(info.layer_idx for info in ihvp.layer_map.layers_info if info.layer is model.branch)
+        assert branch_idx in ihvp.factors.A
+        np.testing.assert_allclose(ihvp.factors.Lambda_corrected[branch_idx].numpy(), [expected_diagonal])
+        if sample_limit == 1:
+            branch_only = torch.tensor([[0.0, 1.0]], dtype=torch.float64)
+            np.testing.assert_allclose(ihvp.precondition_gradient(branch_only).numpy(), [[0.0], [4.0]])
+
+
 def test_pytorch_capture_hygiene_grads_eval_hooks_and_retention():
     """Verify caller .grad preservation, eval() enforcement, inplace ReLU, hook cleanup, and batch-count retention."""
     import gc

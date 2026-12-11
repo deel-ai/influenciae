@@ -111,6 +111,21 @@ def _infer_batch_size(model_inp: Any, y_true: Any, backend: BaseBackend) -> int:
     return _to_int(backend.get_batch_size(y_true))
 
 
+def _slice_batch_leading_axis(obj: Any, count: int) -> Any:
+    """Slice a batch tensor or nested batch container along axis 0 to *count* examples."""
+    if obj is None:
+        return None
+    if isinstance(obj, tuple):
+        return tuple(_slice_batch_leading_axis(item, count) for item in obj)
+    if isinstance(obj, list):
+        return [_slice_batch_leading_axis(item, count) for item in obj]
+    if isinstance(obj, dict):
+        return {key: _slice_batch_leading_axis(val, count) for key, val in obj.items()}
+    if (hasattr(obj, "ndim") and obj.ndim == 0) or (hasattr(obj, "shape") and len(obj.shape) == 0):
+        return obj
+    return obj[:count]
+
+
 def _validate_invocation_batch_size(
     info: "LayerInfo",
     invocation_batch_size: int,
@@ -2349,6 +2364,8 @@ class EKFACFactors(KroneckerFactors):
         accumulator_offload_dir: Optional[str] = None,
         keep_accumulator_offload_artifacts: bool = False,
     ):
+        if n_ekfac_samples is not None and n_ekfac_samples <= 0:
+            raise ValueError("n_ekfac_samples must be a strictly positive integer or None.")
         super().__init__(
             model,
             train_dataset,
@@ -2620,7 +2637,14 @@ class EKFACFactors(KroneckerFactors):
             for batch in train_dataset:
                 batch_tuple = tuple(batch) if isinstance(batch, (list, tuple)) else (batch,)
                 model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
-                batch_size = _to_int(backend.get_batch_size(model_inp))
+                batch_size = _infer_batch_size(model_inp, y_true, backend)
+                if n_ekfac_samples is not None:
+                    remaining = n_ekfac_samples - n_samples
+                    if batch_size > remaining:
+                        model_inp = _slice_batch_leading_axis(model_inp, remaining)
+                        y_true = _slice_batch_leading_axis(y_true, remaining)
+                        sample_weight = _slice_batch_leading_axis(sample_weight, remaining)
+                        batch_size = remaining
                 n_samples += batch_size
 
                 invocations = self._capture_batch_invocations(
@@ -2715,7 +2739,7 @@ class EKFACFactors(KroneckerFactors):
 
             with _no_grad_context(backend):
                 if self.accumulator_offload_mode == "disk":
-                    merged_tensors, merged_examples = merge_tensor_partitions_from_disk(
+                    merged_tensors, _ = merge_tensor_partitions_from_disk(
                         partition_paths,
                         tensor_names=("corrected_sums",),
                     )
@@ -2725,11 +2749,7 @@ class EKFACFactors(KroneckerFactors):
                         idx = info.layer_idx
                         if idx not in merged_corrected:
                             continue
-                        n_examples = merged_examples.get(idx, 0)
-                        if n_examples <= 0:
-                            continue
-
-                        corrected_array = merged_corrected[idx] / float(n_examples)
+                        corrected_array = merged_corrected[idx] / float(n_samples)
                         corrected_tensor = backend.to_device(
                             backend.convert_to_tensor(corrected_array),
                             reference=device_reference,
@@ -2740,11 +2760,20 @@ class EKFACFactors(KroneckerFactors):
                         idx = info.layer_idx
                         if idx not in corrected_sums:
                             continue
-                        n_examples = n_examples_per_layer.get(idx, 0)
-                        if n_examples <= 0:
-                            continue
-
-                        corrected_factor = corrected_sums[idx] / float(n_examples)
+                        corrected_factor = corrected_sums[idx] / float(n_samples)
                         self.Lambda_corrected[idx] = backend.reshape(corrected_factor, (-1,))
+
+                if n_samples > 0:
+                    for info in layer_infos:
+                        idx = info.layer_idx
+                        if idx not in self.Q_A or idx in self.Lambda_corrected:
+                            continue
+                        # The full-data fit observed this layer, but the correction
+                        # subset did not use it, so each selected gradient was zero.
+                        q_a = self.Q_A[idx]
+                        self.Lambda_corrected[idx] = backend.to_device(
+                            backend.zeros((info.n_out * info.n_in_eff,), dtype=backend.get_dtype(q_a)),
+                            reference=q_a,
+                        )
         finally:
             cleanup_partition_dir(partition_dir, keep_artifacts=self.keep_accumulator_offload_artifacts)
