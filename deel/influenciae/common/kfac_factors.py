@@ -45,7 +45,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 import os
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, cast
 import warnings
 
 import numpy as np
@@ -92,6 +92,27 @@ def _to_int(value: Any) -> int:
         return int(value)
     except TypeError:
         return int(value.numpy())
+
+
+def _check_forward_capture_coverage(
+    layer_infos: List["LayerInfo"],
+    seen_forward_layers: Set[int],
+    total_batches: int,
+) -> None:
+    """Raise a clear RuntimeError if any mapped layer recorded zero forward invocations."""
+    if total_batches <= 0:
+        return
+    missing = [
+        f"'{info.layer_name}' (index {info.layer_idx})"
+        for info in layer_infos if info.layer_idx not in seen_forward_layers
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Mapped Keras layers {', '.join(missing)} recorded zero forward invocations "
+            "during full-dataset curvature capture. Run the model eagerly (for example "
+            "with run_eagerly=True or without pre-traced @tf.function call wrappers) so "
+            "preactivation capture can intercept layer calls."
+        )
 
 
 def _shape_to_list(shape: Optional[Tuple[int, ...]]) -> Optional[List[Optional[int]]]:
@@ -1469,10 +1490,12 @@ class KroneckerFactors:
         sample_weight: Optional[Any],
         layer_infos: List[LayerInfo],
     ) -> Dict[int, List[Tuple[Any, Any]]]:
-        """Capture paired detached ``(a, delta)`` per call using per-output tensor hooks."""
+        """Capture paired detached ``(a, delta)`` in eval mode via ``torch.autograd.grad``."""
+        import torch  # pylint: disable=import-outside-toplevel
+
         backend = self.backend
         model = self.model
-        captured: Dict[int, List[List[Any]]] = {info.layer_idx: [] for info in layer_infos}
+        captured: List[Tuple[int, Any, Any]] = []
         handles = []
 
         for info in layer_infos:
@@ -1484,25 +1507,26 @@ class KroneckerFactors:
                 a_detached = a.detach()
                 if self.offload_activations_to_cpu:
                     a_detached = backend.to_cpu(a_detached)
-                entry: List[Any] = [a_detached, None]
-                captured[_idx].append(entry)
-
                 out_tensor = out[0] if isinstance(out, tuple) else out
-                if out_tensor.requires_grad:
-                    def _make_grad_hook(target_entry: List[Any]) -> Callable[[Any], None]:
-                        def _tensor_grad_hook(grad: Any) -> None:
-                            g_detached = grad.detach()
-                            if self.offload_activations_to_cpu:
-                                g_detached = backend.to_cpu(g_detached)
-                            target_entry[1] = g_detached
-                        return _tensor_grad_hook
-
-                    out_tensor.register_hook(_make_grad_hook(entry))
+                captured.append((_idx, a_detached, out_tensor))
+                if isinstance(out_tensor, torch.Tensor) and out_tensor.requires_grad:
+                    cloned = out_tensor.clone()
+                    if isinstance(out, tuple):
+                        return (cloned, *out[1:])
+                    return cloned
+                return None
 
             handles.append(info.layer.register_forward_hook(_fwd_hook))
 
+        pt_model = cast(Any, model.model)
+        training_states = [(module, module.training) for module in pt_model.modules()]
+        pt_model.eval()
+        tracked_outputs: List[Any] = []
+        tracked_positions: List[int] = []
+        grads_by_pos: Dict[int, Any] = {}
+
         try:
-            predictions = model.model(model_inp)
+            predictions = pt_model(model_inp)
             if self.fisher_type == "true":
                 total_loss = self._compute_true_fisher_loss_pytorch(
                     predictions, y_true, sample_weight, model.loss_function
@@ -1515,17 +1539,39 @@ class KroneckerFactors:
                 loss_ps: Any = backend.ensure_per_sample_loss(loss)
                 total_loss = loss_ps.sum()
 
-            total_loss.backward()
-            cast(Any, model.model).zero_grad(set_to_none=True)
-        finally:
-            for h in handles:
-                h.remove()
+            for pos, (_, _, out_tensor) in enumerate(captured):
+                if isinstance(out_tensor, torch.Tensor) and out_tensor.requires_grad:
+                    tracked_positions.append(pos)
+                    tracked_outputs.append(out_tensor)
 
-        paired: Dict[int, List[Tuple[Any, Any]]] = {}
-        for idx, entries in captured.items():
-            complete = [(a, g) for a, g in entries if g is not None]
-            if complete:
-                paired[idx] = complete
+            if tracked_outputs and isinstance(total_loss, torch.Tensor) and total_loss.requires_grad:
+                grads_tuple = torch.autograd.grad(
+                    total_loss,
+                    tracked_outputs,
+                    allow_unused=True,
+                )
+                for pos, grad_val in zip(tracked_positions, grads_tuple):
+                    grads_by_pos[pos] = grad_val
+
+            paired: Dict[int, List[Tuple[Any, Any]]] = {}
+            for pos, (idx, a_detached, out_tensor) in enumerate(captured):
+                grad_out: Optional[Any] = grads_by_pos.get(pos)
+                if grad_out is None:
+                    g_detached = torch.zeros_like(out_tensor).detach()
+                else:
+                    g_detached = grad_out.detach()
+                if self.offload_activations_to_cpu:
+                    g_detached = backend.to_cpu(g_detached)
+                paired.setdefault(idx, []).append((a_detached, g_detached))
+        finally:
+            for handle in handles:
+                handle.remove()
+            for module, was_training in training_states:
+                module.train(was_training)
+            captured.clear()
+            tracked_outputs.clear()
+            grads_by_pos.clear()
+
         return paired
 
     def _keras_preactivation(self, layer: Any, x: Any) -> Any:
@@ -1565,7 +1611,7 @@ class KroneckerFactors:
         layer_infos: List[LayerInfo],
     ) -> Dict[int, List[Tuple[Any, Any]]]:
         """Capture paired ``(a, preact_grad)`` per call using a single GradientTape sweep."""
-        import tensorflow as tf
+        import tensorflow as tf  # pylint: disable=import-outside-toplevel
 
         backend = self.backend
         model = self.model
@@ -1585,12 +1631,21 @@ class KroneckerFactors:
                     def _wrapped_call(
                         *args,
                         _idx=idx,
+                        _layer_name=info.layer_name,
                         _layer=layer,
                         _orig=orig_call,
                         _has_inline_act=has_inline_act,
                         _tape=tape,
                         **kwargs,
                     ):
+                        if not tf.executing_eagerly():
+                            raise RuntimeError(
+                                f"Mapped layer '{_layer_name}' (index {_idx}) executed inside a "
+                                "traced TensorFlow graph (@tf.function) during curvature capture. "
+                                "Run the model eagerly (for example with run_eagerly=True or "
+                                "without @tf.function call wrappers) so preactivation capture can "
+                                "record eager tensors."
+                            )
                         x = args[0] if args else kwargs.get("inputs")
                         if _has_inline_act:
                             preact = self._keras_preactivation(_layer, x)
@@ -1600,6 +1655,14 @@ class KroneckerFactors:
                             preact = _orig(*args, **kwargs)
                             _tape.watch(preact)
                             out = preact
+
+                        if tf.is_symbolic_tensor(preact):
+                            raise RuntimeError(
+                                f"Mapped layer '{_layer_name}' (index {_idx}) produced a symbolic "
+                                "tensor during curvature capture. Run the model eagerly (for "
+                                "example with run_eagerly=True or without @tf.function call "
+                                "wrappers) so preactivation capture can record eager tensors."
+                            )
 
                         a_store = backend.to_cpu(x) if self.offload_activations_to_cpu else x
                         recorded_records.append((_idx, a_store, preact))
@@ -1637,9 +1700,9 @@ class KroneckerFactors:
                         delattr(info.layer, "call")
 
         paired: Dict[int, List[Tuple[Any, Any]]] = {}
-        for (idx, a_store, _preact), g in zip(recorded_records, grads):
+        for (idx, a_store, preact), g in zip(recorded_records, grads):
             if g is None:
-                continue
+                g = tf.zeros_like(preact)
             g_store = backend.to_cpu(g) if self.offload_activations_to_cpu else g
             paired.setdefault(idx, []).append((a_store, g_store))
         return paired
@@ -1881,13 +1944,17 @@ class KroneckerFactors:
             n_examples_per_layer = {}
 
         try:
+            dataset_seen_forward_layers: Set[int] = set()
+            total_batches = 0
             for batch in train_dataset:
+                total_batches += 1
                 batch_tuple = tuple(batch) if isinstance(batch, (list, tuple)) else (batch,)
                 model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
 
                 invocations = self._capture_batch_invocations(
                     model_inp, y_true, sample_weight, layer_infos
                 )
+                dataset_seen_forward_layers.update(invocations)
 
                 with _no_grad_context(backend):
                     for info in layer_infos:
@@ -1970,6 +2037,9 @@ class KroneckerFactors:
                 if self.data_partition_size is not None and partition_batch_count >= self.data_partition_size:
                     _flush_partition_to_checkpoint()
                     partition_batch_count = 0
+
+            if backend.framework.value == "tensorflow":
+                _check_forward_capture_coverage(layer_infos, dataset_seen_forward_layers, total_batches)
 
             if self.data_partition_size is not None and partition_batch_count > 0:
                 _flush_partition_to_checkpoint()

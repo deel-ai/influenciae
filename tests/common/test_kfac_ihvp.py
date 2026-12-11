@@ -1496,3 +1496,61 @@ def test_checkpoint_schema_v1_rejected_tf(tmp_path):
 
     with pytest.raises(ValueError, match="schema version"):
         KfacIHVP(inf_model, ds, factors_path=str(ckpt_dir))
+
+
+# ---------------------------------------------------------------------------
+# 8. Follow-up correctness & hygiene regression gates (TensorFlow)
+# ---------------------------------------------------------------------------
+
+
+def test_traced_tf_function_raises_capture_error_vs_zero_grad_tf():
+    """Pre-traced @tf.function bypassing layer.call must raise RuntimeError identifying the layer."""
+    class TracedModel(tf.keras.Model):
+        def __init__(self):
+            super().__init__()
+            self.hidden = Dense(2, use_bias=False, dtype=tf.float64, name="traced_dense")
+
+        @tf.function
+        def call(self, inputs, training=False):
+            _ = training
+            return self.hidden(inputs)
+
+    x = tf.random.normal((4, 3), dtype=tf.float64)
+    y = tf.random.normal((4, 2), dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y)).batch(2)
+    loss_fn = MeanSquaredError(reduction=Reduction.NONE)
+
+    # 1. Pre-traced @tf.function with matching batch shape bypasses layer.call completely
+    traced_same = TracedModel()
+    _ = traced_same(x[:2], training=False)
+    traced_same_inf = InfluenceModel(traced_same, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    with pytest.raises(RuntimeError, match="traced_dense.*run_eagerly=True"):
+        KfacIHVP(traced_same_inf, ds, damping=0.25)
+
+    # 2. Pre-traced @tf.function with different shape retraces inside graph mode during capture
+    traced_retrace = TracedModel()
+    _ = traced_retrace(x[:1], training=False)
+    traced_retrace_inf = InfluenceModel(traced_retrace, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    with pytest.raises(RuntimeError, match="traced_dense.*run_eagerly=True"):
+        KfacIHVP(traced_retrace_inf, ds, damping=0.25)
+
+    # Contrast: eager model with observed zero gradient (disconnected/stopped output) succeeds with zero curvature
+    class ZeroGradEagerModel(tf.keras.Model):
+        def __init__(self):
+            super().__init__()
+            self.hidden = Dense(2, use_bias=False, dtype=tf.float64, name="zero_grad_dense")
+
+        def call(self, inputs, training=False):
+            _ = training
+            return tf.stop_gradient(self.hidden(inputs))
+
+    eager_zero = ZeroGradEagerModel()
+    _ = eager_zero(x[:1], training=False)
+    eager_inf = InfluenceModel(eager_zero, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    kfac_zero = KfacIHVP(eager_inf, ds, damping=0.25)
+    v = tf.eye(eager_inf.nb_params, dtype=tf.float64)
+    np.testing.assert_allclose(
+        kfac_zero.precondition_gradient(v).numpy(),
+        4.0 * np.eye(eager_inf.nb_params),
+        atol=1e-12,
+    )

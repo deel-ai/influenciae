@@ -1415,3 +1415,110 @@ def test_left_aligned_sample_weight_broadcasting_pytorch(shared_mask):
     for differentiate in (backend.compute_jacobian, backend._compute_jacobian_loop):
         with pytest.raises(ValueError, match="input batch size"):
             differentiate(model, weights, loss_fn, x, y, bad_batch)
+
+
+def test_pytorch_capture_hygiene_grads_eval_hooks_and_retention():
+    """Verify caller .grad preservation, eval() enforcement, inplace ReLU, hook cleanup, and batch-count retention."""
+    import gc
+    import weakref
+
+    torch.manual_seed(240)
+    model = nn.Sequential(
+        nn.Linear(4, 6, bias=True, dtype=torch.float64),
+        nn.BatchNorm1d(6, dtype=torch.float64),
+        nn.ReLU(inplace=True),
+        nn.Dropout(p=0.5),
+        nn.Linear(6, 2, bias=True, dtype=torch.float64),
+    )
+    model.train()
+    # Mixed training state: explicitly put final linear in eval mode while outer model is train
+    model[4].eval()
+    bn = model[1]
+    mean_before = bn.running_mean.clone()
+    var_before = bn.running_var.clone()
+    tracked_before = bn.num_batches_tracked.clone()
+
+    # Pre-existing caller gradients: nonzero sentinel on layer 0 weight, None on layer 0 bias & layer 4
+    sentinel = torch.full_like(model[0].weight, 7.25)
+    model[0].weight.grad = sentinel.clone()
+    model[0].bias.grad = None
+    model[4].weight.grad = None
+    model[4].bias.grad = None
+
+    x = torch.randn(12, 4, dtype=torch.float64)
+    y = torch.randn(12, 2, dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y), batch_size=3, shuffle=False)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+
+    ek1 = EkfacIHVP(inf_model, loader, damping=0.1)
+    ek2 = EkfacIHVP(inf_model, loader, damping=0.1)
+
+    # 1. Caller .grad buffers are completely untouched
+    assert model[0].weight.grad is not None
+    assert torch.equal(model[0].weight.grad, sentinel)
+    assert model[0].bias.grad is None
+    assert model[4].weight.grad is None
+    assert model[4].bias.grad is None
+
+    # 2. BatchNorm running stats unchanged, Dropout disabled (deterministic), training states restored
+    assert torch.equal(bn.running_mean, mean_before)
+    assert torch.equal(bn.running_var, var_before)
+    assert torch.equal(bn.num_batches_tracked, tracked_before)
+    assert model.training is True
+    assert bn.training is True
+    assert model[3].training is True
+    assert model[4].training is False
+    for info in ek1.layer_map.layers_info:
+        idx = info.layer_idx
+        np.testing.assert_allclose(ek1.factors.Lambda_corrected[idx].numpy(), ek2.factors.Lambda_corrected[idx].numpy(), atol=0.0)
+        assert len(info.layer._forward_hooks) == 0  # pylint: disable=protected-access
+
+    # 3. inplace=True ReLU produces identical factors to inplace=False ReLU
+    model_non_inplace = nn.Sequential(
+        nn.Linear(4, 6, bias=True, dtype=torch.float64),
+        nn.BatchNorm1d(6, dtype=torch.float64),
+        nn.ReLU(inplace=False),
+        nn.Dropout(p=0.5),
+        nn.Linear(6, 2, bias=True, dtype=torch.float64),
+    )
+    model_non_inplace.load_state_dict(model.state_dict())
+    inf_non_inplace = InfluenceModel(
+        model_non_inplace, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none")
+    )
+    ek_non_inplace = EkfacIHVP(inf_non_inplace, loader, damping=0.1)
+    for info in ek1.layer_map.layers_info:
+        idx = info.layer_idx
+        np.testing.assert_allclose(
+            ek1.factors.Lambda_corrected[idx].numpy(),
+            ek_non_inplace.factors.Lambda_corrected[idx].numpy(),
+            rtol=1e-10,
+            atol=1e-10,
+        )
+
+    # 4. Retained state is independent of batch count and batch tensors are not retained
+    weak_refs = []
+
+    class TrackingDataset:
+        def __init__(self, n_batches):
+            self._n_batches = n_batches
+
+        def __iter__(self):
+            for _ in range(self._n_batches):
+                bx = torch.randn(3, 4, dtype=torch.float64)
+                by = torch.randn(3, 2, dtype=torch.float64)
+                weak_refs.append(weakref.ref(bx))
+                yield bx, by
+
+    ek_small = EkfacIHVP(inf_model, TrackingDataset(2), damping=0.1)
+    ek_large = EkfacIHVP(inf_model, TrackingDataset(10), damping=0.1)
+    gc.collect()
+    assert all(ref() is None for ref in weak_refs)
+
+    def _factor_nbytes(ek):
+        total = 0
+        for d in (ek.factors.A, ek.factors.G, ek.factors.Q_A, ek.factors.Q_G, ek.factors.Lambda_corrected):
+            for t in d.values():
+                total += t.numel() * t.element_size()
+        return total
+
+    assert _factor_nbytes(ek_small) == _factor_nbytes(ek_large)
