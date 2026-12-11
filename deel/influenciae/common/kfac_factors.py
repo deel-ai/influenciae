@@ -94,6 +94,38 @@ def _to_int(value: Any) -> int:
         return int(value.numpy())
 
 
+def _infer_batch_size(model_inp: Any, y_true: Any, backend: BaseBackend) -> int:
+    """Infer the leading example batch size from *model_inp* (or fallback *y_true*)."""
+    candidate = model_inp
+    while isinstance(candidate, (list, tuple, dict)):
+        if isinstance(candidate, dict):
+            if not candidate:
+                break
+            candidate = next(iter(candidate.values()))
+        else:
+            if not candidate:
+                break
+            candidate = candidate[0]
+    if candidate is not None and hasattr(candidate, "shape"):
+        return _to_int(backend.get_batch_size(candidate))
+    return _to_int(backend.get_batch_size(y_true))
+
+
+def _validate_invocation_batch_size(
+    info: "LayerInfo",
+    invocation_batch_size: int,
+    model_batch_size: int,
+) -> None:
+    """Reject flattened-token invocations whose leading axis does not match model batch size."""
+    if invocation_batch_size != model_batch_size:
+        raise ValueError(
+            f"Layer '{info.layer_name}' (index {info.layer_idx}) was invoked with batch size "
+            f"{invocation_batch_size}, which does not match model batch size {model_batch_size}. "
+            "Flattened token invocations such as (B*T, D) cannot preserve per-example identity "
+            "for K-FAC/EK-FAC curvature estimation; pass structured (B, T, D) inputs instead."
+        )
+
+
 def _check_forward_capture_coverage(
     layer_infos: List["LayerInfo"],
     seen_forward_layers: Set[int],
@@ -1251,67 +1283,168 @@ class KroneckerFactors:
             w = tf.expand_dims(w, axis=-1)
         return w
 
-    def _build_position_weights_for_invocation(
+    def _build_position_weights_pytorch(
         self,
+        info: LayerInfo,
         batch_size: int,
         n_positions: int,
+        pos_shape: Tuple[int, ...],
+        sample_weight: Optional[Any],
+        y_true: Any,
+        loss_function: LossFunction,
+        reference_tensor: Any,
+    ) -> Optional[Tensor]:
+        """Derive per-position ``(B, T)`` weights/mask on PyTorch, or ``None`` if uniform."""
+        import torch  # pylint: disable=import-outside-toplevel
+        from torch import nn  # pylint: disable=import-outside-toplevel
+
+        dtype = self.backend.get_dtype(reference_tensor)
+        device = reference_tensor.device
+        is_conv2d = self.backend.is_conv2d_layer(info.layer)
+        pos_w: Optional[torch.Tensor] = None
+
+        if sample_weight is not None:
+            if isinstance(sample_weight, torch.Tensor):
+                sw = sample_weight.detach().to(device=device, dtype=dtype)
+            else:
+                sw = torch.as_tensor(sample_weight, device=device, dtype=dtype)
+            if sw.ndim > 0 and sw.shape[0] == 1:
+                sw = sw.expand(batch_size, *sw.shape[1:])
+            sw_shape = tuple(int(d) for d in sw.shape)
+            if sw_shape == (batch_size,):
+                pos_w = sw.unsqueeze(1).expand(batch_size, n_positions)
+            elif sw_shape == (batch_size, 1) or (
+                sw_shape and sw_shape[0] == batch_size and sw.numel() == batch_size
+            ):
+                pos_w = sw.reshape(batch_size, 1).expand(batch_size, n_positions)
+            elif is_conv2d:
+                if sw_shape in (
+                    (batch_size, *pos_shape),
+                    (batch_size, 1, *pos_shape),
+                    (batch_size, *pos_shape, 1),
+                ):
+                    pos_w = sw.reshape(batch_size, n_positions)
+            elif n_positions == 1 and sw.ndim > 1 and sw_shape[0] == batch_size and sw.numel() > batch_size:
+                if self.fisher_type == "true":
+                    raise ValueError(
+                        "fisher_type='true' does not support per-output sample_weight on 2-D layers; "
+                        "provide per-sample weights of shape (B,) or (B, 1)."
+                    )
+                pos_w = (sw.reshape(batch_size, -1) > 0).any(dim=1, keepdim=True).to(dtype=dtype)
+            elif pos_shape and sw_shape in (
+                (batch_size, *pos_shape),
+                (batch_size, *pos_shape, 1),
+            ):
+                pos_w = sw.reshape(batch_size, n_positions)
+
+        if isinstance(loss_function, nn.CrossEntropyLoss) and y_true is not None:
+            ignore_index = getattr(loss_function, "ignore_index", -100)
+            yt = y_true.detach()
+            if yt.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+                yt_shape = tuple(int(d) for d in yt.shape)
+                active: Optional[torch.Tensor] = None
+                if yt_shape == (batch_size,):
+                    active = (yt != ignore_index).to(device=device, dtype=dtype).unsqueeze(1).expand(
+                        batch_size, n_positions
+                    )
+                elif pos_shape and yt_shape == (batch_size, *pos_shape):
+                    active = (yt != ignore_index).to(device=device, dtype=dtype).reshape(
+                        batch_size, n_positions
+                    )
+                if active is not None:
+                    pos_w = active if pos_w is None else (pos_w * active)
+
+        return pos_w
+
+    def _build_position_weights_tensorflow(
+        self,
+        info: LayerInfo,
+        batch_size: int,
+        n_positions: int,
+        pos_shape: Tuple[int, ...],
+        sample_weight: Optional[Any],
+        y_true: Any,
+        loss_function: LossFunction,
+        reference_tensor: Any,
+    ) -> Optional[Tensor]:
+        """Derive per-position ``(B, T)`` weights/mask on TensorFlow, or ``None`` if uniform."""
+        import tensorflow as tf  # pylint: disable=import-outside-toplevel
+
+        dtype = self.backend.get_dtype(reference_tensor)
+        is_conv2d = self.backend.is_conv2d_layer(info.layer)
+        pos_w_tf: Optional[tf.Tensor] = None
+
+        if sample_weight is not None:
+            sw = tf.cast(sample_weight, dtype)
+            sw_shape = tuple(int(d) for d in tf.shape(sw).numpy())
+            sw_numel = int(np.prod(sw_shape)) if sw_shape else 1
+            if sw_shape == (batch_size,):
+                pos_w_tf = tf.broadcast_to(tf.expand_dims(sw, axis=1), (batch_size, n_positions))
+            elif sw_shape == (batch_size, 1) or (
+                sw_shape and sw_shape[0] == batch_size and sw_numel == batch_size
+            ):
+                pos_w_tf = tf.broadcast_to(tf.reshape(sw, (batch_size, 1)), (batch_size, n_positions))
+            elif is_conv2d:
+                if sw_shape in (
+                    (batch_size, *pos_shape),
+                    (batch_size, *pos_shape, 1),
+                    (batch_size, 1, *pos_shape),
+                ):
+                    pos_w_tf = tf.reshape(sw, (batch_size, n_positions))
+            elif n_positions == 1 and len(sw_shape) > 1 and sw_shape[0] == batch_size and sw_numel > batch_size:
+                if self.fisher_type == "true":
+                    raise ValueError(
+                        "fisher_type='true' does not support per-output sample_weight on 2-D layers; "
+                        "provide per-sample weights of shape (B,) or (B, 1)."
+                    )
+                pos_w_tf = tf.cast(
+                    tf.reduce_any(
+                        tf.reshape(sw, (batch_size, -1)) > tf.cast(0, dtype),
+                        axis=1,
+                        keepdims=True,
+                    ),
+                    dtype,
+                )
+            elif pos_shape and sw_shape in (
+                (batch_size, *pos_shape),
+                (batch_size, *pos_shape, 1),
+            ):
+                pos_w_tf = tf.reshape(sw, (batch_size, n_positions))
+        return pos_w_tf
+
+    def _build_position_weights_for_invocation(
+        self,
+        info: LayerInfo,
+        batch_size: int,
+        n_positions: int,
+        pos_shape: Tuple[int, ...],
         sample_weight: Optional[Any],
         y_true: Any,
         loss_function: LossFunction,
         reference_tensor: Any,
     ) -> Optional[Tensor]:
         """Derive per-position ``(B, T)`` weights/mask for an invocation, or ``None`` if uniform."""
-        backend = self.backend
-        dtype = backend.get_dtype(reference_tensor)
-
-        if backend.framework.value == "pytorch":
-            import torch  # pylint: disable=import-outside-toplevel
-            from torch import nn  # pylint: disable=import-outside-toplevel
-
-            device = reference_tensor.device
-            pos_w: Optional[torch.Tensor] = None
-
-            if sample_weight is not None:
-                sw = sample_weight.detach().to(device=device, dtype=dtype)
-                if sw.ndim == 1 and sw.shape[0] == batch_size:
-                    pos_w = sw.unsqueeze(1).expand(batch_size, n_positions)
-                elif sw.shape[0] == batch_size and sw.numel() == batch_size * n_positions:
-                    pos_w = sw.reshape(batch_size, n_positions)
-                elif sw.shape[0] == batch_size and n_positions == 1:
-                    # Per-output weights on a 2D layer: active if any output weight > 0
-                    reduced = sw.reshape(batch_size, -1).mean(dim=1, keepdim=True)
-                    pos_w = reduced
-
-            if isinstance(loss_function, nn.CrossEntropyLoss) and y_true is not None:
-                ignore_index = getattr(loss_function, "ignore_index", -100)
-                yt = y_true.detach()
-                if yt.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
-                    active: Optional[torch.Tensor] = None
-                    if yt.ndim == 1 and yt.shape[0] == batch_size:
-                        active = (yt != ignore_index).to(device=device, dtype=dtype).unsqueeze(1).expand(
-                            batch_size, n_positions
-                        )
-                    elif yt.shape[0] == batch_size and yt.numel() == batch_size * n_positions:
-                        active = (yt != ignore_index).to(device=device, dtype=dtype).reshape(batch_size, n_positions)
-                    if active is not None:
-                        pos_w = active if pos_w is None else (pos_w * active)
-
-            return pos_w
-
-        import tensorflow as tf
-
-        pos_w_tf: Optional[tf.Tensor] = None
-        if sample_weight is not None:
-            sw = tf.cast(sample_weight, dtype)
-            sw_shape = tf.shape(sw)
-            sw_rank = sw.shape.rank
-            if sw_rank == 1:
-                pos_w_tf = tf.broadcast_to(tf.expand_dims(sw, axis=1), (batch_size, n_positions))
-            elif sw_rank is not None and int(tf.size(sw).numpy()) == batch_size * n_positions:
-                pos_w_tf = tf.reshape(sw, (batch_size, n_positions))
-            elif n_positions == 1 and int(sw_shape[0].numpy()) == batch_size:
-                pos_w_tf = tf.reduce_mean(tf.reshape(sw, (batch_size, -1)), axis=1, keepdims=True)
-        return pos_w_tf
+        if self.backend.framework.value == "pytorch":
+            return self._build_position_weights_pytorch(
+                info=info,
+                batch_size=batch_size,
+                n_positions=n_positions,
+                pos_shape=pos_shape,
+                sample_weight=sample_weight,
+                y_true=y_true,
+                loss_function=loss_function,
+                reference_tensor=reference_tensor,
+            )
+        return self._build_position_weights_tensorflow(
+            info=info,
+            batch_size=batch_size,
+            n_positions=n_positions,
+            pos_shape=pos_shape,
+            sample_weight=sample_weight,
+            y_true=y_true,
+            loss_function=loss_function,
+            reference_tensor=reference_tensor,
+        )
 
     def _compute_true_fisher_loss_pytorch(
         self,
@@ -1716,8 +1849,8 @@ class KroneckerFactors:
         info: LayerInfo,
         activation: Tensor,
         grad_output: Tensor,
-    ) -> Tuple[Tensor, Tensor]:
-        """Format one invocation as ``(a_3d, g_3d)`` of shapes ``(B, T, n_in_eff)`` and ``(B, T, n_out)``."""
+    ) -> Tuple[Tensor, Tensor, Tuple[int, ...]]:
+        """Format one invocation as ``(a_3d, g_3d, pos_shape)``."""
         backend = self.backend
         if backend.is_conv2d_layer(info.layer):
             return self._prepare_conv2d_3d(info, activation, grad_output)
@@ -1750,6 +1883,7 @@ class KroneckerFactors:
                 f"{batch_size} vs {g_batch_size}."
             )
 
+        pos_shape = tuple(int(dim) for dim in a_shape[1:-1])
         a_3d = backend.reshape(a, (batch_size, -1, info.n_in))
         g_3d = backend.reshape(g, (batch_size, -1, info.n_out))
         if int(backend.tensor_shape(a_3d)[1]) != int(backend.tensor_shape(g_3d)[1]):
@@ -1762,14 +1896,14 @@ class KroneckerFactors:
             ones = backend.ones_like(a_3d[:, :, :1])
             a_3d = backend.concat([a_3d, ones], axis=2)
 
-        return a_3d, g_3d
+        return a_3d, g_3d, pos_shape
 
     def _prepare_conv2d_3d(
         self,
         info: LayerInfo,
         activation: Tensor,
         grad_output: Tensor,
-    ) -> Tuple[Tensor, Tensor]:
+    ) -> Tuple[Tensor, Tensor, Tuple[int, ...]]:
         """Unfold Conv2d activations and align gradients as ``(B, L, n_in_eff)`` and ``(B, L, C_out)``."""
         if self.backend.framework.value == "pytorch":
             return self._prepare_conv2d_3d_pytorch(info, activation, grad_output)
@@ -1780,10 +1914,10 @@ class KroneckerFactors:
         info: LayerInfo,
         activation: Any,
         grad_output: Any,
-    ) -> Tuple[Any, Any]:
+    ) -> Tuple[Any, Any, Tuple[int, ...]]:
         """PyTorch Conv2d unfolding preserving separate ``(B, L)`` axes."""
-        import torch
-        import torch.nn.functional as F
+        import torch  # pylint: disable=import-outside-toplevel
+        import torch.nn.functional as F  # pylint: disable=import-outside-toplevel
 
         layer = info.layer
         padding = layer.padding
@@ -1819,22 +1953,23 @@ class KroneckerFactors:
             a_3d = torch.cat([a_3d, ones], dim=2)
 
         # (B, C_out, H', W') -> (B, L, C_out)
+        spatial_shape = (int(grad_output.shape[2]), int(grad_output.shape[3]))
         g_3d = grad_output.permute(0, 2, 3, 1).reshape(b, -1, info.n_out)
         if int(g_3d.shape[1]) != int(n_loc):
             raise ValueError(
                 f"Conv2d patch/gradient spatial mismatch for layer '{info.layer_name}': "
                 f"{int(n_loc)} vs {int(g_3d.shape[1])}."
             )
-        return a_3d, g_3d
+        return a_3d, g_3d, spatial_shape
 
     def _prepare_conv2d_3d_tensorflow(
         self,
         info: LayerInfo,
         activation: Any,
         grad_output: Any,
-    ) -> Tuple[Any, Any]:
+    ) -> Tuple[Any, Any, Tuple[int, ...]]:
         """TensorFlow Conv2D unfolding preserving separate ``(B, L)`` axes."""
-        import tensorflow as tf
+        import tensorflow as tf  # pylint: disable=import-outside-toplevel
 
         layer = info.layer
         kernel_size = layer.kernel_size
@@ -1851,6 +1986,8 @@ class KroneckerFactors:
         )
         shape = tf.shape(a_patches)
         b = shape[0]
+        h_out = _to_int(shape[1])
+        w_out = _to_int(shape[2])
         n_loc = shape[1] * shape[2]
         patch_dim = shape[3]
 
@@ -1865,7 +2002,7 @@ class KroneckerFactors:
                 f"Conv2D patch/gradient spatial mismatch for layer '{info.layer_name}': "
                 f"{_to_int(n_loc)} vs {_to_int(tf.shape(g_3d)[1])}."
             )
-        return a_3d, g_3d
+        return a_3d, g_3d, (h_out, w_out)
 
     # ------------------------------------------------------------------
     # Factor computation
@@ -1950,6 +2087,7 @@ class KroneckerFactors:
                 total_batches += 1
                 batch_tuple = tuple(batch) if isinstance(batch, (list, tuple)) else (batch,)
                 model_inp, y_true, sample_weight = model.process_batch_for_loss_fn(batch_tuple)
+                model_batch_size = _infer_batch_size(model_inp, y_true, backend)
 
                 invocations = self._capture_batch_invocations(
                     model_inp, y_true, sample_weight, layer_infos
@@ -1977,15 +2115,18 @@ class KroneckerFactors:
                             a = _detach_tensor(backend, a)
                             g = _detach_tensor(backend, g)
 
-                            a_3d, g_3d = self._prepare_invocation_3d(info, a, g)
+                            a_3d, g_3d, pos_shape = self._prepare_invocation_3d(info, a, g)
                             b_sz = _to_int(backend.get_batch_size(a_3d))
+                            _validate_invocation_batch_size(info, b_sz, model_batch_size)
                             n_pos = int(backend.tensor_shape(a_3d)[1])
                             if batch_examples is None:
                                 batch_examples = b_sz
 
                             pos_w = self._build_position_weights_for_invocation(
+                                info=info,
                                 batch_size=b_sz,
                                 n_positions=n_pos,
+                                pos_shape=pos_shape,
                                 sample_weight=sample_weight,
                                 y_true=y_true,
                                 loss_function=model.loss_function,
@@ -2004,10 +2145,10 @@ class KroneckerFactors:
                                     a_weighted = a_flat * backend.sqrt(w_pos)
                                     inv_a_weight = float(np.asarray(backend.to_numpy(backend.reduce_sum(w_pos))))
                                 else:
-                                    # Empirical Fisher: exclude masked positions (w == 0) from A and count
+                                    # Empirical Fisher: exclude masked positions (w == 0) from A and count.
+                                    # Backprop already routes the masked loss derivative into g_flat.
                                     active_mask = backend.cast(w_flat > zeros_w, backend.get_dtype(a_flat))
                                     a_weighted = a_flat * active_mask
-                                    g_flat = g_flat * active_mask
                                     inv_a_weight = float(np.asarray(backend.to_numpy(backend.reduce_sum(active_mask))))
                             else:
                                 a_weighted = a_flat
@@ -2424,28 +2565,14 @@ class EKFACFactors(KroneckerFactors):
                             a = _detach_tensor(backend, a)
                             g = _detach_tensor(backend, g)
 
-                            a_3d, g_3d = self._prepare_invocation_3d(info, a, g)
+                            a_3d, g_3d, _ = self._prepare_invocation_3d(info, a, g)
                             b_sz = _to_int(backend.get_batch_size(a_3d))
-                            n_pos = int(backend.tensor_shape(a_3d)[1])
+                            _validate_invocation_batch_size(info, b_sz, batch_size)
                             if layer_batch_size is None:
                                 layer_batch_size = b_sz
 
-                            pos_w = self._build_position_weights_for_invocation(
-                                batch_size=b_sz,
-                                n_positions=n_pos,
-                                sample_weight=sample_weight,
-                                y_true=y_true,
-                                loss_function=model.loss_function,
-                                reference_tensor=a_3d,
-                            )
-                            if pos_w is not None:
-                                zeros_pw = backend.zeros_like(pos_w)
-                                active_mask = backend.cast(
-                                    backend.expand_dims(pos_w > zeros_pw, axis=-1),
-                                    backend.get_dtype(g_3d),
-                                )
-                                g_3d = g_3d * active_mask
-
+                            # Backprop already routes masked loss derivatives into g_3d;
+                            # never re-mask g_3d using output-coordinate masks.
                             a_parts.append(a_3d)
                             g_parts.append(g_3d)
 

@@ -1503,6 +1503,170 @@ def test_checkpoint_schema_v1_rejected_tf(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def _direct_weighted_per_example_grads_tf(model, weights, loss_fn, x_all, y_all, sw_all=None):
+    """Differentiate the explicitly weighted loss one example at a time (independent oracle)."""
+    per_example = []
+    for i in range(int(x_all.shape[0])):
+        with tf.GradientTape() as tape:
+            pred = model(x_all[i:i + 1], training=False)
+            if sw_all is not None:
+                loss = loss_fn(y_all[i:i + 1], pred, sw_all[i:i + 1])
+            else:
+                loss = loss_fn(y_all[i:i + 1], pred)
+            total = tf.reduce_sum(loss)
+        grads = tape.gradient(total, weights)
+        per_example.append([
+            (g.numpy() if g is not None else np.zeros(tuple(w.shape), dtype=np.float64))
+            for g, w in zip(grads, weights)
+        ])
+    return per_example
+
+
+def _collect_first_order_scores_tf(calc, train_ds, query_ds):
+    """Collect public train-side and query-side influence score matrices of shape (n_query, n_train)."""
+    train_rows = []
+    for _query_batch, scores_ds in calc.estimate_influence_values_in_batches(query_ds, train_ds):
+        per_train = [scores.numpy() for _train_batch, scores in scores_ds]
+        train_rows.append(np.concatenate(per_train, axis=1))
+    train_mat = np.concatenate(train_rows, axis=0)
+
+    query_rows = []
+    for _query_batch, scores_ds in calc.estimate_influence_values_query_batched(query_ds, train_ds):
+        per_train = [scores.numpy() for _train_batch, scores in scores_ds]
+        query_rows.append(np.concatenate(per_train, axis=1))
+    query_mat = np.concatenate(query_rows, axis=0)
+    return train_mat, query_mat
+
+
+def test_masked_curvature_and_public_scoring_oracle_tf():
+    """Aligned mask, reversed tokens (diag=64), and flattened-token rejection against independent oracle."""
+    from deel.influenciae.influence import FirstOrderInfluenceCalculator
+
+    loss_fn = MeanSquaredError(reduction=Reduction.NONE)
+    damping = 0.25
+
+    # 1. Aligned token mask on 3-scalar-token sequence: compare diagonal and public train/query scores
+    dense = Dense(1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)
+    model = Sequential([Input(shape=(3, 1), dtype=tf.float64), dense])
+    x_train = tf.constant([[[1.0], [3.0], [5.0]], [[2.0], [4.0], [6.0]]], dtype=tf.float64)
+    y_train = tf.zeros((2, 3, 1), dtype=tf.float64)
+    sw_train = tf.constant([[1.0, 0.0, 0.0], [1.0, 0.5, 0.0]], dtype=tf.float64)
+    x_query = tf.constant([[[1.0], [7.0], [9.0]]], dtype=tf.float64)
+    y_query = tf.zeros((1, 3, 1), dtype=tf.float64)
+    sw_query = tf.constant([[1.0, 0.0, 0.0]], dtype=tf.float64)
+
+    train_ds = tf.data.Dataset.from_tensor_slices((x_train, y_train, sw_train)).batch(2)
+    query_ds = tf.data.Dataset.from_tensor_slices((x_query, y_query, sw_query)).batch(1)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ekfac = EkfacIHVP(inf_model, train_ds, damping=damping)
+    direct_train = _direct_weighted_per_example_grads_tf(model, [dense.kernel], loss_fn, x_train, y_train, sw_train)
+    direct_query = _direct_weighted_per_example_grads_tf(model, [dense.kernel], loss_fn, x_query, y_query, sw_query)
+
+    g_train_vec = np.array([g[0].reshape(-1) for g in direct_train])
+    g_query_vec = np.array([g[0].reshape(-1) for g in direct_query])
+    lam_oracle = np.mean(g_train_vec ** 2, axis=0)
+    np.testing.assert_allclose(ekfac.factors.Lambda_corrected[0].numpy(), lam_oracle, rtol=1e-10, atol=1e-10)
+
+    inv_h_oracle = 1.0 / (lam_oracle[0] + damping)
+    expected_scores = g_query_vec @ (g_train_vec * inv_h_oracle).T
+
+    calc = FirstOrderInfluenceCalculator(inf_model, train_ds, ekfac, normalize=False)
+    train_scores, query_scores = _collect_first_order_scores_tf(calc, train_ds, query_ds)
+    np.testing.assert_allclose(train_scores, expected_scores, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(query_scores, expected_scores, rtol=1e-10, atol=1e-10)
+
+    # 2. Reversed tokens after scalar Dense layer: mask=[1, 0] selects token 1 (x=2) -> grad=8, diag=64
+    inp_rev = Input(shape=(2, 1), dtype=tf.float64)
+    dense_rev = Dense(1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)
+    out_rev = tf.keras.layers.Lambda(lambda z: tf.reverse(z, axis=[1]), dtype=tf.float64)(dense_rev(inp_rev))
+    rev_model = tf.keras.Model(inputs=inp_rev, outputs=out_rev)
+
+    x_rev = tf.constant([[[1.0], [2.0]]], dtype=tf.float64)
+    y_rev = tf.zeros((1, 2, 1), dtype=tf.float64)
+    sw_rev = tf.constant([[1.0, 0.0]], dtype=tf.float64)
+    rev_ds = tf.data.Dataset.from_tensor_slices((x_rev, y_rev, sw_rev)).batch(1)
+    rev_inf = InfluenceModel(rev_model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ek_rev = EkfacIHVP(rev_inf, rev_ds, damping=damping)
+    rev_idx = ek_rev.layer_map.layers_info[0].layer_idx
+    np.testing.assert_allclose(ek_rev.factors.Lambda_corrected[rev_idx].numpy(), np.array([64.0]), rtol=1e-10, atol=1e-10)
+
+    direct_rev = _direct_weighted_per_example_grads_tf(rev_model, [dense_rev.kernel], loss_fn, x_rev, y_rev, sw_rev)
+    g_rev = np.array([g[0].reshape(-1) for g in direct_rev])
+    np.testing.assert_allclose(g_rev, np.array([[8.0]]), atol=1e-12)
+    expected_rev_score = (g_rev / (64.0 + damping)) @ g_rev.T
+
+    calc_rev = FirstOrderInfluenceCalculator(rev_inf, rev_ds, ek_rev, normalize=False)
+    tr_rev, q_rev = _collect_first_order_scores_tf(calc_rev, rev_ds, rev_ds)
+    np.testing.assert_allclose(tr_rev, expected_rev_score, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(q_rev, expected_rev_score, rtol=1e-10, atol=1e-10)
+
+    # 3. Flattened (B*T, D) invocation must be rejected explicitly
+    class FlattenedTokenModelTF(tf.keras.Model):
+        def __init__(self):
+            super().__init__()
+            self.dense = Dense(1, use_bias=False, dtype=tf.float64)
+
+        def call(self, inputs, training=False):
+            _ = training
+            shape = tf.shape(inputs)
+            flat = tf.reshape(inputs, (shape[0] * shape[1], shape[2]))
+            out = self.dense(flat)
+            return tf.reshape(out, (shape[0], shape[1], 1))
+
+    flat_model = FlattenedTokenModelTF()
+    _ = flat_model(x_rev, training=False)
+    flat_inf = InfluenceModel(flat_model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    with pytest.raises(ValueError, match="Flattened token invocations"):
+        EkfacIHVP(flat_inf, rev_ds, damping=damping)
+    with pytest.raises(ValueError, match="Flattened token invocations"):
+        KfacIHVP(flat_inf, rev_ds, damping=damping)
+
+
+def test_per_output_2d_weights_and_conv2d_mask_guard_tf():
+    """2-D per-output weights must raise on true Fisher / use active indicator on empirical; 2-D mask skips Conv2D."""
+    from tensorflow.keras.layers import Conv2D
+
+    tf.random.set_seed(205)
+    dense = Dense(2, use_bias=False, dtype=tf.float64)
+    model = Sequential([Input(shape=(3,), dtype=tf.float64), dense])
+    x = tf.constant([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]], dtype=tf.float64)
+    y = tf.zeros((2, 2), dtype=tf.float64)
+    sw_per_out = tf.constant([[1.0, 0.0], [0.0, 0.0]], dtype=tf.float64)
+    ds = tf.data.Dataset.from_tensor_slices((x, y, sw_per_out)).batch(2)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+
+    with pytest.raises(ValueError, match="per-output sample_weight"):
+        KfacIHVP(inf_model, ds, damping=0.1, fisher_type="true")
+
+    # Custom elementwise MSE so TF accepts (B, 2) per-output weights cleanly
+    def elem_mse(y_true, y_pred, sample_weight=None):
+        loss = tf.square(y_pred - y_true)
+        if sample_weight is not None:
+            loss = loss * tf.cast(sample_weight, loss.dtype)
+        return loss
+
+    inf_elem = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=elem_mse)
+    kfac_emp = KfacIHVP(inf_elem, ds, damping=0.1, fisher_type="empirical")
+    expected_a = np.outer(x[0].numpy(), x[0].numpy())
+    np.testing.assert_allclose(kfac_emp.factors.A[0].numpy(), expected_a, atol=1e-12)
+
+    # Conv2D with H'*W' == 4 and a 2-D (B, 4) sequence mask must NOT mask Conv2D spatial activations
+    inp_c = Input(shape=(2, 2, 1), dtype=tf.float64)
+    conv = Conv2D(1, 1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)
+    out_c = tf.keras.layers.Reshape((4, 1), dtype=tf.float64)(conv(inp_c))
+    conv_model = tf.keras.Model(inputs=inp_c, outputs=out_c)
+    x_img = tf.constant([[[[1.0], [2.0]], [[3.0], [4.0]]]], dtype=tf.float64)
+    y_seq = tf.zeros((1, 4, 1), dtype=tf.float64)
+    seq_mask = tf.constant([[1.0, 0.0, 0.0, 0.0]], dtype=tf.float64)
+    conv_ds = tf.data.Dataset.from_tensor_slices((x_img, y_seq, seq_mask)).batch(1)
+    conv_inf = InfluenceModel(conv_model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+    kfac_conv = KfacIHVP(conv_inf, conv_ds, damping=0.1, fisher_type="empirical")
+    conv_idx = kfac_conv.layer_map.layers_info[0].layer_idx
+    np.testing.assert_allclose(kfac_conv.factors.A[conv_idx].numpy(), np.array([[7.5]]), atol=1e-12)
+
+
 def test_traced_tf_function_raises_capture_error_vs_zero_grad_tf():
     """Pre-traced @tf.function bypassing layer.call must raise RuntimeError identifying the layer."""
     class TracedModel(tf.keras.Model):

@@ -41,12 +41,27 @@ Iterative methods (`ConjugateGradientDescentIHVP`, `LissaIHVP`) keep the train-s
   positions, `G_l` summed over active positions per example and averaged over examples); EK-FAC
   forms the per-example gradient matrix $M_s = \sum_{c,t} \delta_{s,c,t} a_{s,c,t}^{\mathsf T}$
   across all positions and calls before rotating and squaring. Masked positions (`sample_weight == 0`
-  or `ignore_index`) are excluded from active counts and activation moments.
+  or `ignore_index`) are excluded from active counts and activation
+  moments without re-masking backpropagated layer derivatives.
+- **Boundary contracts:**
+  - *Sequence / token inputs:* Pass 3-D `(B, T, D)` inputs to sequence layers so per-example
+    identity is preserved; flattened `(B*T, D)` invocations whose leading batch dimension differs
+    from the model input batch size raise `ValueError`.
+  - *Eager Keras execution:* Run Keras models eagerly when fitting K-FAC/EK-FAC factors; a
+    pre-traced `@tf.function` that bypasses `layer.call` hooks raises `RuntimeError` naming
+    the uncaptured layer(s) during the full-data K-FAC pass.
+  - *Activation masks & per-output weights:* 2-D `(B, T)` activation masks assume aligned
+    `(B, T, D)` sequence layers and are not applied to `Conv2d` spatial positions unless spatial
+    dimensions match `(B, H', W')`. Under `fisher_type="true"`, NLL residuals/terms are scaled by
+    `sqrt(sample_weight)` and per-output feature weights on 2-D layers are rejected with
+    `ValueError` (under `fisher_type="empirical"`, 2-D per-output weights act as an active-example
+    indicator).
 - **Fisher variants:**
   - `fisher_type="empirical"` (default): differentiates `model.loss_function` on observed targets.
   - `fisher_type="true"`: samples targets from the modeled predictive distribution and differentiates
     its negative log-likelihood score (unit-variance Gaussian `0.5 * sum((f - y)^2)` for MSE losses,
-    unweighted categorical NLL for cross-entropy, elementwise Bernoulli NLL for binary cross-entropy).
+    unweighted categorical NLL for cross-entropy, elementwise Bernoulli NLL for binary cross-entropy),
+    scaling sample weights via `sqrt(sample_weight)`.
     Unsupported losses or options (e.g. `L1Loss`, `Huber`, `label_smoothing != 0`, class weights)
     raise `ValueError` rather than falling back silently.
 - **Damping:** `EkfacIHVP` defaults to `damping_mode="scalar"` with `damping=1e-4` for compatibility.

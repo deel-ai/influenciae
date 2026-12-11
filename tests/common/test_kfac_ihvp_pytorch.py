@@ -1366,6 +1366,41 @@ def test_checkpoint_schema_v1_rejected_pytorch(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def _direct_weighted_per_example_grads_pytorch(model, weights, loss_fn, x_all, y_all, sw_all=None):
+    """Differentiate the explicitly left-aligned weighted loss one example at a time."""
+    per_example = []
+    for i in range(x_all.shape[0]):
+        pred = model(x_all[i:i + 1])
+        loss = loss_fn(pred, y_all[i:i + 1])
+        if sw_all is not None:
+            w = sw_all[i:i + 1].to(device=loss.device, dtype=loss.dtype)
+            while w.ndim < loss.ndim:
+                w = w.unsqueeze(-1)
+            loss = loss * w
+        grads = torch.autograd.grad(loss.sum(), weights, allow_unused=True)
+        per_example.append([
+            (g.detach().cpu().numpy() if g is not None else np.zeros(p.shape, dtype=np.float64))
+            for g, p in zip(grads, weights)
+        ])
+    return per_example
+
+
+def _collect_first_order_scores_pytorch(calc, train_loader, query_loader):
+    """Collect public train-side and query-side influence score matrices of shape (n_query, n_train)."""
+    train_rows = []
+    for _query_batch, scores_ds in calc.estimate_influence_values_in_batches(query_loader, train_loader):
+        per_train = [scores.detach().cpu().numpy() for _train_batch, scores in scores_ds]
+        train_rows.append(np.concatenate(per_train, axis=1))
+    train_mat = np.concatenate(train_rows, axis=0)
+
+    query_rows = []
+    for _query_batch, scores_ds in calc.estimate_influence_values_query_batched(query_loader, train_loader):
+        per_train = [scores.detach().cpu().numpy() for _train_batch, scores in scores_ds]
+        query_rows.append(np.concatenate(per_train, axis=1))
+    query_mat = np.concatenate(query_rows, axis=0)
+    return train_mat, query_mat
+
+
 @pytest.mark.parametrize("shared_mask", [False, True])
 def test_left_aligned_sample_weight_broadcasting_pytorch(shared_mask):
     """Per-example and shared token masks agree across the batch and Jacobian paths."""
@@ -1415,6 +1450,145 @@ def test_left_aligned_sample_weight_broadcasting_pytorch(shared_mask):
     for differentiate in (backend.compute_jacobian, backend._compute_jacobian_loop):
         with pytest.raises(ValueError, match="input batch size"):
             differentiate(model, weights, loss_fn, x, y, bad_batch)
+
+
+def test_masked_curvature_and_public_scoring_oracle_pytorch():
+    """Aligned mask, reversed tokens (diag=64), and flattened-token rejection against independent oracle."""
+    from deel.influenciae.influence import FirstOrderInfluenceCalculator
+
+    loss_fn = nn.MSELoss(reduction="none")
+    damping = 0.25
+
+    # 1. Aligned token mask on 3-scalar-token sequence: compare diagonal and public train/query scores
+    torch.manual_seed(201)
+    layer = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        layer.weight.fill_(1.0)
+    model = nn.Sequential(layer)
+    x_train = torch.tensor([[[1.0], [3.0], [5.0]], [[2.0], [4.0], [6.0]]], dtype=torch.float64)
+    y_train = torch.zeros(2, 3, 1, dtype=torch.float64)
+    sw_train = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.5, 0.0]], dtype=torch.float64)
+    x_query = torch.tensor([[[1.0], [7.0], [9.0]]], dtype=torch.float64)
+    y_query = torch.zeros(1, 3, 1, dtype=torch.float64)
+    sw_query = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64)
+
+    train_loader = DataLoader(TensorDataset(x_train, y_train, sw_train), batch_size=2, shuffle=False)
+    query_loader = DataLoader(TensorDataset(x_query, y_query, sw_query), batch_size=1, shuffle=False)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ekfac = EkfacIHVP(inf_model, train_loader, damping=damping)
+    direct_train = _direct_weighted_per_example_grads_pytorch(model, [layer.weight], loss_fn, x_train, y_train, sw_train)
+    direct_query = _direct_weighted_per_example_grads_pytorch(model, [layer.weight], loss_fn, x_query, y_query, sw_query)
+
+    g_train_vec = np.array([g[0].reshape(-1) for g in direct_train])  # (2, 1)
+    g_query_vec = np.array([g[0].reshape(-1) for g in direct_query])  # (1, 1)
+    lam_oracle = np.mean(g_train_vec ** 2, axis=0)
+    np.testing.assert_allclose(ekfac.factors.Lambda_corrected[0].numpy(), lam_oracle, rtol=1e-10, atol=1e-10)
+
+    inv_h_oracle = 1.0 / (lam_oracle[0] + damping)
+    expected_scores = g_query_vec @ (g_train_vec * inv_h_oracle).T
+
+    calc = FirstOrderInfluenceCalculator(inf_model, train_loader, ekfac, normalize=False)
+    train_scores, query_scores = _collect_first_order_scores_pytorch(calc, train_loader, query_loader)
+    np.testing.assert_allclose(train_scores, expected_scores, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(query_scores, expected_scores, rtol=1e-10, atol=1e-10)
+
+    # A shared (1, T) mask must also select the first activation for every example.
+    shared_mask = sw_train[:1]
+    kfac_shared = KfacIHVP(inf_model, [(x_train, y_train, shared_mask)], damping=damping)
+    np.testing.assert_allclose(kfac_shared.factors.A[0].numpy(), [[2.5]], atol=1e-12)
+
+    # 2. Reversed tokens after scalar linear layer: mask=[1, 0] selects token 1 (x=2) -> grad=8, diag=64
+    class ReversedTokenModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+            with torch.no_grad():
+                self.lin.weight.fill_(1.0)
+
+        def forward(self, inp):
+            return torch.flip(self.lin(inp), dims=[1])
+
+    rev_model = ReversedTokenModel()
+    x_rev = torch.tensor([[[1.0], [2.0]]], dtype=torch.float64)
+    y_rev = torch.zeros(1, 2, 1, dtype=torch.float64)
+    sw_rev = torch.tensor([[1.0, 0.0]], dtype=torch.float64)
+    rev_loader = DataLoader(TensorDataset(x_rev, y_rev, sw_rev), batch_size=1, shuffle=False)
+    rev_inf = InfluenceModel(rev_model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+
+    ek_rev = EkfacIHVP(rev_inf, rev_loader, damping=damping)
+    np.testing.assert_allclose(ek_rev.factors.Lambda_corrected[0].numpy(), np.array([64.0]), rtol=1e-10, atol=1e-10)
+
+    direct_rev = _direct_weighted_per_example_grads_pytorch(rev_model, [rev_model.lin.weight], loss_fn, x_rev, y_rev, sw_rev)
+    g_rev = np.array([g[0].reshape(-1) for g in direct_rev])  # [[8.0]]
+    np.testing.assert_allclose(g_rev, np.array([[8.0]]), atol=1e-12)
+    expected_rev_score = (g_rev / (64.0 + damping)) @ g_rev.T
+
+    calc_rev = FirstOrderInfluenceCalculator(rev_inf, rev_loader, ek_rev, normalize=False)
+    tr_rev, q_rev = _collect_first_order_scores_pytorch(calc_rev, rev_loader, rev_loader)
+    np.testing.assert_allclose(tr_rev, expected_rev_score, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(q_rev, expected_rev_score, rtol=1e-10, atol=1e-10)
+
+    # 3. Flattened (B*T, D) invocation must be rejected explicitly
+    class FlattenedTokenModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+
+        def forward(self, inp):
+            b, t, d = inp.shape
+            out = self.lin(inp.reshape(b * t, d))
+            return out.reshape(b, t, 1)
+
+    flat_model = FlattenedTokenModel()
+    flat_inf = InfluenceModel(flat_model, start_layer=0, last_layer=-1, loss_function=loss_fn)
+    with pytest.raises(ValueError, match="Flattened token invocations"):
+        EkfacIHVP(flat_inf, rev_loader, damping=damping)
+    with pytest.raises(ValueError, match="Flattened token invocations"):
+        KfacIHVP(flat_inf, rev_loader, damping=damping)
+
+
+def test_per_output_2d_weights_and_conv2d_mask_guard_pytorch():
+    """2-D per-output weights must raise on true Fisher / use active indicator on empirical; 2-D mask skips Conv2d."""
+    torch.manual_seed(205)
+    lin = nn.Linear(3, 2, bias=False, dtype=torch.float64)
+    model = nn.Sequential(lin)
+    x = torch.tensor([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]], dtype=torch.float64)
+    y = torch.zeros(2, 2, dtype=torch.float64)
+    sw_per_out = torch.tensor([[1.0, 0.0], [0.0, 0.0]], dtype=torch.float64)
+    loader = DataLoader(TensorDataset(x, y, sw_per_out), batch_size=2, shuffle=False)
+    inf_model = InfluenceModel(model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+
+    # True Fisher must reject per-output feature weights on a 2-D layer
+    with pytest.raises(ValueError, match="per-output sample_weight"):
+        KfacIHVP(inf_model, loader, damping=0.1, fisher_type="true")
+
+    # Empirical Fisher uses active indicator (sw > 0).any(dim=1) -> example 0 active, example 1 excluded
+    kfac_emp = KfacIHVP(inf_model, loader, damping=0.1, fisher_type="empirical")
+    expected_a = np.outer(x[0].numpy(), x[0].numpy())
+    np.testing.assert_allclose(kfac_emp.factors.A[0].numpy(), expected_a, atol=1e-12)
+
+    # Conv2d with H'*W' == 4 and a 2-D (B, 4) mask must NOT mask Conv2d spatial activations
+    class ConvThenHead(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(1, 1, kernel_size=1, bias=False, dtype=torch.float64)
+            with torch.no_grad():
+                self.conv.weight.fill_(1.0)
+
+        def forward(self, inp):
+            h = self.conv(inp)
+            return h.reshape(inp.shape[0], 4, 1)
+
+    conv_model = ConvThenHead()
+    x_img = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]], dtype=torch.float64)
+    y_seq = torch.zeros(1, 4, 1, dtype=torch.float64)
+    seq_mask = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float64)
+    conv_loader = DataLoader(TensorDataset(x_img, y_seq, seq_mask), batch_size=1, shuffle=False)
+    conv_inf = InfluenceModel(conv_model, start_layer=0, last_layer=-1, loss_function=nn.MSELoss(reduction="none"))
+    kfac_conv = KfacIHVP(conv_inf, conv_loader, damping=0.1, fisher_type="empirical")
+    # Mean of x^2 across all 4 spatial locations = (1 + 4 + 9 + 16) / 4 = 7.5 (not 1.0)
+    np.testing.assert_allclose(kfac_conv.factors.A[0].numpy(), np.array([[7.5]]), atol=1e-12)
 
 
 def test_pytorch_capture_hygiene_grads_eval_hooks_and_retention():
