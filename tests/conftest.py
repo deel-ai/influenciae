@@ -86,6 +86,7 @@ _TENSORFLOW_PATTERNS = [
     "common/test_kfac_ihvp.py",
     # Influence tests
     "influence/test_first_order_influence_calculator.py",
+    "influence/test_query_batching.py",
     "influence/test_second_order_influence.py",
     "influence/test_arnoldi_influence_calculator.py",
     # RPS tests
@@ -145,6 +146,7 @@ def pytest_ignore_collect(collection_path, config):
             "test_backend_tensorflow.py",
             "test_kfac_ihvp.py",
             "test_first_order_influence_calculator.py",
+            "test_query_batching.py",
             "test_second_order_influence.py",
             "test_arnoldi_influence_calculator.py",
             "test_representer_point_l2.py", "test_rps_lje.py",
