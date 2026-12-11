@@ -21,6 +21,10 @@ from deel.influenciae.influence import SecondOrderInfluenceCalculator
 pytestmark = pytest.mark.pytorch
 
 
+def _apply_ihvp(ihvp, grads):
+    return ihvp._compute_ihvp_single_batch((grads,), use_gradient=False).T
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 def test_jacobian_sample_weights(fallback, monkeypatch):
     layer = torch.nn.Linear(1, 2, bias=False, dtype=torch.float64)
@@ -215,11 +219,11 @@ def test_precision_autocast_and_eval_mode_restoration():
     raw_ac = torch.arange(lin_model.nb_params, dtype=torch.float32).reshape(1, lin_model.nb_params) / 10.0
     ref_fit = KfacIHVP(lin_model, [(x_ac, y_ac)], damping=0.2)
     ref_solve = ref_fit._compute_ihvp_single_batch((x_ac, y_ac), use_gradient=True)
-    ref_precond = ref_fit.precondition_gradient(raw_ac)
+    ref_precond = _apply_ihvp(ref_fit, raw_ac)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         ac_fit = KfacIHVP(lin_model, [(x_ac, y_ac)], damping=0.2)
         ac_solve = ac_fit._compute_ihvp_single_batch((x_ac, y_ac), use_gradient=True)
-        ac_precond = ac_fit.precondition_gradient(raw_ac)
+        ac_precond = _apply_ihvp(ac_fit, raw_ac)
     assert ac_fit.factors.A[0].dtype == torch.float32
     assert ac_fit.factors.G[0].dtype == torch.float32
     assert ac_fit.factors.Q_A[0].dtype == torch.float32
@@ -324,17 +328,17 @@ def test_ihvp_factories_round_trip():
 
     kfac_built = KfacIHVPFactory(damping=0.25, target_layers=[1]).build(model, [(x, y)])
     kfac_direct = KfacIHVP(model, [(x, y)], damping=0.25, target_layers=[1])
-    torch.testing.assert_close(kfac_built.precondition_gradient(raw), kfac_direct.precondition_gradient(raw))
+    torch.testing.assert_close(_apply_ihvp(kfac_built, raw), _apply_ihvp(kfac_direct, raw))
 
     ekfac_rel = EkfacIHVPFactory(damping_mode="relative").build(model, [(x, y)])
     ekfac_rel_direct = EkfacIHVP(model, [(x, y)], damping_mode="relative")
     assert ekfac_rel.damping == 0.1
     assert ekfac_rel.damping_mode == "relative"
-    torch.testing.assert_close(ekfac_rel.precondition_gradient(raw), ekfac_rel_direct.precondition_gradient(raw))
+    torch.testing.assert_close(_apply_ihvp(ekfac_rel, raw), _apply_ihvp(ekfac_rel_direct, raw))
 
     ekfac_sub = EkfacIHVPFactory(damping=0.2, n_ekfac_samples=2).build(model, [(x, y)])
     ekfac_sub_direct = EkfacIHVP(model, [(x, y)], damping=0.2, n_ekfac_samples=2)
-    torch.testing.assert_close(ekfac_sub.precondition_gradient(raw), ekfac_sub_direct.precondition_gradient(raw))
+    torch.testing.assert_close(_apply_ihvp(ekfac_sub, raw), _apply_ihvp(ekfac_sub_direct, raw))
 
 
 def test_module_partitioning_and_cpu_offload_parity():
@@ -358,8 +362,8 @@ def test_module_partitioning_and_cpu_offload_parity():
         base = ihvp_cls(model, data, damping=0.2)
         partitioned = ihvp_cls(model, data, damping=0.2, module_partition_size=1)
         offloaded = ihvp_cls(model, data, damping=0.2, offload_activations_to_cpu=True)
-        torch.testing.assert_close(partitioned.precondition_gradient(raw), base.precondition_gradient(raw))
-        torch.testing.assert_close(offloaded.precondition_gradient(raw), base.precondition_gradient(raw))
+        torch.testing.assert_close(_apply_ihvp(partitioned, raw), _apply_ihvp(base, raw))
+        torch.testing.assert_close(_apply_ihvp(offloaded, raw), _apply_ihvp(base, raw))
 
 
 def test_kfac_zero_damping_subnormal_and_bool_rejection():
@@ -389,7 +393,7 @@ def test_kfac_zero_damping_subnormal_and_bool_rejection():
     cond_model = BaseInfluenceModel(Conditional(), loss_function=torch.nn.MSELoss(reduction="none"))
     x32 = torch.eye(2)
     subnormal = KfacIHVP(cond_model, [(x32, x32)], damping=1e-45, singular_block_policy="zero")
-    solved = subnormal.precondition_gradient(torch.ones((1, cond_model.nb_params)))
+    solved = _apply_ihvp(subnormal, torch.ones((1, cond_model.nb_params)))
     assert torch.isfinite(solved).all()
     torch.testing.assert_close(solved[:, 6:], torch.zeros((1, 6)))
     with pytest.raises(ValueError, match="Singular"):
@@ -412,7 +416,7 @@ def test_nested_targets_batch_size():
     for ihvp_cls in (KfacIHVP, EkfacIHVP):
         ref = ihvp_cls(flat_model, [(x, y)], damping=0.2)
         nested = ihvp_cls(nested_model, [(x, {"main": y})], damping=0.2)
-        torch.testing.assert_close(nested.precondition_gradient(raw), ref.precondition_gradient(raw))
+        torch.testing.assert_close(_apply_ihvp(nested, raw), _apply_ihvp(ref, raw))
 
 
 def test_ekfac_correction_prefix_omitting_conditional_layer():
@@ -450,7 +454,7 @@ def test_ekfac_correction_prefix_omitting_conditional_layer():
     ones = torch.ones((1, model.nb_params), dtype=torch.float64)
     w_start, w_end = branch_info.weight_span
     b_start, b_end = branch_info.bias_span
-    rel_out = omitted.precondition_gradient(ones)
+    rel_out = _apply_ihvp(omitted, ones)
     torch.testing.assert_close(rel_out[:, w_start:w_end], torch.zeros((1, w_end - w_start), dtype=torch.float64))
     torch.testing.assert_close(rel_out[:, b_start:b_end], torch.zeros((1, b_end - b_start), dtype=torch.float64))
 
@@ -458,7 +462,7 @@ def test_ekfac_correction_prefix_omitting_conditional_layer():
         EkfacIHVP(model, data, n_ekfac_samples=2, damping_mode="relative", singular_block_policy="raise")
 
     scalar_omitted = EkfacIHVP(model, data, n_ekfac_samples=2, damping=0.5, damping_mode="scalar")
-    scalar_out = scalar_omitted.precondition_gradient(ones)
+    scalar_out = _apply_ihvp(scalar_omitted, ones)
     torch.testing.assert_close(scalar_out[:, w_start:w_end], torch.full((1, w_end - w_start), 2.0, dtype=torch.float64))
     torch.testing.assert_close(scalar_out[:, b_start:b_end], torch.full((1, b_end - b_start), 2.0, dtype=torch.float64))
 
@@ -755,9 +759,9 @@ def test_unused_block_singular_handling():
     x = torch.eye(2)
     fit = KfacIHVP(model, [(x, x)], damping=0.25)
     grads = torch.ones(1, model.nb_params)
-    torch.testing.assert_close(fit.precondition_gradient(grads)[:, 6:], torch.full((1, 6), 4.))
+    torch.testing.assert_close(_apply_ihvp(fit, grads)[:, 6:], torch.full((1, 6), 4.))
     fit = EkfacIHVP(model, [(x, x)], damping_mode="relative")
-    torch.testing.assert_close(fit.precondition_gradient(grads)[:, 6:], torch.zeros((1, 6)))
+    torch.testing.assert_close(_apply_ihvp(fit, grads)[:, 6:], torch.zeros((1, 6)))
     with pytest.raises(ValueError, match="Singular"):
         EkfacIHVP(model, [(x, x)], damping_mode="relative", singular_block_policy="raise")
 
