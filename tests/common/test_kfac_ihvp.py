@@ -1550,6 +1550,21 @@ def test_zero_active_weight_block_and_small_eig_stability_tf():
         atol=1e-12,
     )
 
+    # Scalar 0-D sample_weight materializes zero blocks and slices safely
+    from deel.influenciae.common.kfac_factors import _slice_batch_leading_axis
+
+    assert _slice_batch_leading_axis(0.0, 1) == 0.0
+    scalar_ds = tf.data.Dataset.from_tensors((x, y, tf.constant(0.0, dtype=tf.float64)))
+    ek_scalar_zero = EkfacIHVP(inf_model, scalar_ds, damping=0.25, n_ekfac_samples=1)
+    np.testing.assert_allclose(ek_scalar_zero.factors.A[0].numpy(), np.zeros((3, 3)), atol=1e-12)
+    np.testing.assert_allclose(ek_scalar_zero.factors.G[0].numpy(), np.zeros((2, 2)), atol=1e-12)
+    np.testing.assert_allclose(ek_scalar_zero.factors.Lambda_corrected[0].numpy(), np.zeros(6), atol=1e-12)
+    np.testing.assert_allclose(
+        ek_scalar_zero.precondition_gradient(v).numpy(),
+        4.0 * np.eye(inf_model.nb_params),
+        atol=1e-12,
+    )
+
     ekfac_rel_zero = EkfacIHVP(inf_model, ds, damping_mode="relative", singular_block_policy="zero")
     np.testing.assert_allclose(
         ekfac_rel_zero.precondition_gradient(v).numpy(),
@@ -1969,10 +1984,23 @@ def test_ekfac_correction_prefix_can_skip_a_fitted_layer_tf():
         )
         branch_idx = next(info.layer_idx for info in ihvp.layer_map.layers_info if info.layer is model.branch)
         assert branch_idx in ihvp.factors.A
+        # G must average over all 3 dataset examples (0 + 4^2 + 8^2) / 3 = 80 / 3, not 80 / 2.
+        np.testing.assert_allclose(ihvp.factors.G[branch_idx].numpy(), [[80.0 / 3.0]], rtol=1e-10)
         np.testing.assert_allclose(ihvp.factors.Lambda_corrected[branch_idx].numpy(), [expected_diagonal])
         if sample_limit == 1:
             branch_only = tf.constant([[0.0, 1.0]], dtype=tf.float64)
             np.testing.assert_allclose(ihvp.precondition_gradient(branch_only).numpy(), [[0.0], [4.0]])
+
+    # Shared (1, T) mask must also broadcast to all examples in TensorFlow activation moments (parity with PyTorch)
+    dense_seq = Dense(1, use_bias=False, kernel_initializer="ones", dtype=tf.float64)
+    seq_model = Sequential([Input(shape=(3, 1), dtype=tf.float64), dense_seq])
+    x_seq = tf.constant([[[1.0], [3.0], [5.0]], [[2.0], [4.0], [6.0]]], dtype=tf.float64)
+    y_seq = tf.zeros_like(x_seq)
+    shared_mask = tf.constant([[1.0, 0.0, 0.0]], dtype=tf.float64)
+    seq_inf = InfluenceModel(seq_model, start_layer=0, last_layer=-1, loss_function=MeanSquaredError(reduction=Reduction.NONE))
+    shared_ds = tf.data.Dataset.from_tensors((x_seq, y_seq, shared_mask))
+    kfac_shared = KfacIHVP(seq_inf, shared_ds, damping=0.25, fisher_type="true")
+    np.testing.assert_allclose(kfac_shared.factors.A[0].numpy(), [[2.5]], atol=1e-12)
 
 
 def test_ekfac_unequal_block_scales_scalar_and_relative_damping_tf():

@@ -1474,6 +1474,19 @@ def test_zero_active_weight_block_and_small_eig_stability_pytorch():
         atol=1e-12,
     )
 
+    # Scalar 0-D sample_weight (both tensor and Python float) also materializes zero blocks and slices safely
+    for scalar_zero in (torch.tensor(0.0, dtype=torch.float64), 0.0):
+        scalar_ds = [(x, y, scalar_zero)]
+        ek_scalar_zero = EkfacIHVP(inf_model, scalar_ds, damping=0.25, n_ekfac_samples=1)
+        np.testing.assert_allclose(ek_scalar_zero.factors.A[0].numpy(), np.zeros((3, 3)), atol=1e-12)
+        np.testing.assert_allclose(ek_scalar_zero.factors.G[0].numpy(), np.zeros((2, 2)), atol=1e-12)
+        np.testing.assert_allclose(ek_scalar_zero.factors.Lambda_corrected[0].numpy(), np.zeros(6), atol=1e-12)
+        np.testing.assert_allclose(
+            ek_scalar_zero.precondition_gradient(v).numpy(),
+            4.0 * np.eye(inf_model.nb_params),
+            atol=1e-12,
+        )
+
     ekfac_rel_zero = EkfacIHVP(inf_model, loader, damping_mode="relative", singular_block_policy="zero")
     np.testing.assert_allclose(
         ekfac_rel_zero.precondition_gradient(v).numpy(),
@@ -1727,10 +1740,25 @@ def test_ekfac_correction_prefix_can_skip_a_fitted_layer_pytorch():
         ihvp = EkfacIHVP(inf_model, loader, damping=0.25, n_ekfac_samples=sample_limit, module_partition_size=1)
         branch_idx = next(info.layer_idx for info in ihvp.layer_map.layers_info if info.layer is model.branch)
         assert branch_idx in ihvp.factors.A
+        # G must average over all 3 dataset examples (0 + 4^2 + 8^2) / 3 = 80 / 3, not 80 / 2.
+        np.testing.assert_allclose(ihvp.factors.G[branch_idx].numpy(), [[80.0 / 3.0]], rtol=1e-10)
         np.testing.assert_allclose(ihvp.factors.Lambda_corrected[branch_idx].numpy(), [expected_diagonal])
         if sample_limit == 1:
             branch_only = torch.tensor([[0.0, 1.0]], dtype=torch.float64)
             np.testing.assert_allclose(ihvp.precondition_gradient(branch_only).numpy(), [[0.0], [4.0]])
+
+    # A watched layer never invoked across the entire dataset must materialize zero A/G blocks
+    neg_inputs = torch.tensor([[-1.0], [-2.0]], dtype=torch.float64)
+    neg_loader = DataLoader(TensorDataset(neg_inputs, torch.zeros_like(neg_inputs)), batch_size=1, shuffle=False)
+    kfac_unused = KfacIHVP(inf_model, neg_loader, damping=0.25)
+    branch_idx = next(info.layer_idx for info in kfac_unused.layer_map.layers_info if info.layer is model.branch)
+    assert branch_idx in kfac_unused.factors.A and branch_idx in kfac_unused.factors.G
+    np.testing.assert_allclose(kfac_unused.factors.A[branch_idx].numpy(), [[0.0]], atol=1e-12)
+    np.testing.assert_allclose(kfac_unused.factors.G[branch_idx].numpy(), [[0.0]], atol=1e-12)
+    branch_only = torch.tensor([[0.0, 1.0]], dtype=torch.float64)
+    np.testing.assert_allclose(kfac_unused.precondition_gradient(branch_only).numpy(), [[0.0], [4.0]])
+    with pytest.raises(ValueError, match="Singular curvature block"):
+        KfacIHVP(inf_model, neg_loader, damping=0.0, singular_block_policy="raise")
 
 
 def test_pytorch_capture_hygiene_grads_eval_hooks_and_retention():
