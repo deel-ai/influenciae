@@ -20,7 +20,7 @@ from .base_group_influence import BaseGroupInfluenceCalculator
 
 from ..common import InfluenceModel
 from ..common import BaseInfluenceCalculator
-from ..common import InverseHessianVectorProduct, IHVPCalculator
+from ..common import InverseHessianVectorProduct, InverseHessianVectorProductFactory, IHVPCalculator
 
 from ..types import DatasetLike, Tensor
 
@@ -72,7 +72,8 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
             self,
             model: InfluenceModel,
             dataset: DatasetLike,
-            ihvp_calculator: Union[str, InverseHessianVectorProduct, IHVPCalculator] = 'exact',
+            ihvp_calculator: Union[str, InverseHessianVectorProduct, InverseHessianVectorProductFactory,
+                                   IHVPCalculator] = 'exact',
             n_samples_for_hessian: Optional[int] = None,
             shuffle_buffer_size: Optional[int] = 10000,
             normalize: bool = False
