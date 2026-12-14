@@ -39,6 +39,31 @@ def test_query_scores_match_train_side(ihvp_class, normalize):
     np.testing.assert_array_equal(samples[0, :, 0], [2., 1.])
 
 
+def test_ranking_uses_training_processor_and_preserves_structured_samples():
+    core = tf.keras.Sequential([
+        tf.keras.layers.Input((1,)), tf.keras.layers.Dense(1, use_bias=False, kernel_initializer="ones"),
+    ])
+    training = InfluenceModel(
+        core, start_layer=0, loss_function=lambda y, f: tf.square(y - f),
+        process_batch_for_loss_fn=lambda batch: (batch[0]["x"], batch[1], None),
+    )
+    evaluation = InfluenceModel(core, start_layer=0, loss_function=lambda y, f: tf.abs(y - f))
+    fit = ExactIHVP(training, train_hessian=tf.constant([[2.]]))
+    train = ({"x": tf.constant([[2.], [1.]]), "id": tf.constant([101, 102])}, tf.constant([[1.75], [-1.]]))
+    queries = [(tf.ones((1, 1)), tf.zeros((1, 1))), (tf.ones((1, 1)), tf.constant([[2.]]))]
+    calculator = FirstOrderInfluenceCalculator(evaluation, [train], fit)
+    first, second = calculator.top_k(
+        queries, [train], k=5, preconditioning_mode="query", query_batching_config=QueryBatchingConfig(2, 2),
+    )
+    # Query derivatives are +1 and -1; training derivatives are 1 and 4.
+    np.testing.assert_allclose(first[1], [[2., 0.5]])
+    np.testing.assert_allclose(second[1], [[-0.5, -2.]])
+    np.testing.assert_array_equal(first[2]["id"], [[102, 101]])
+    np.testing.assert_array_equal(second[2]["id"], [[101, 102]])
+    np.testing.assert_array_equal(first[2]["x"], [[[1.], [2.]]])
+    assert first[2]["id"].dtype == tf.int32
+
+
 def test_exact_query_preconditioning_on_sequence_hessian():
     core = tf.keras.Sequential([tf.keras.layers.Input((2, 1)), tf.keras.layers.Dense(1, use_bias=False)])
     model = InfluenceModel(core, start_layer=0, loss_function=lambda y, f: tf.square(y - f))

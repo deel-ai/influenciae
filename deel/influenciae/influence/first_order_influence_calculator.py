@@ -27,7 +27,7 @@ from ..common import InverseHessianVectorProduct, InverseHessianVectorProductFac
 from ..types import DType, DatasetLike, Tensor
 from ..utils.nearest_neighbors import BaseNearestNeighbors
 from ..utils.partitioning import as_batch_tuple, is_one_shot, slice_batch
-from ..utils.sorted_dict import BatchSort, ORDER
+from ..utils.sorted_dict import ORDER
 
 
 class _ScoreDataset:
@@ -316,19 +316,21 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         device: Optional[str],
     ) -> Iterator[Tuple[Tuple[Any, ...], Tensor]]:
         backend = self._backend
+        # A supplied IHVP can use a different loss and batch processor for training.
+        train_model = self.ihvp_calculator.model
         for batch in train_set:
             batch = as_batch_tuple(self._query_batch(batch, device))
             chunks: Iterable[Tuple[Any, ...]]
             if config.score_data_partitions == 1:
                 chunks = (batch,)
             else:
-                inputs, targets, _ = self.model.process_batch_for_loss_fn(batch)
+                inputs, targets, _ = train_model.process_batch_for_loss_fn(batch)
                 size = self._infer_batch_size(inputs, targets)
                 width = max(1, (size + config.score_data_partitions - 1) // config.score_data_partitions)
                 chunks = (slice_batch(batch, start, min(start + width, size), size) for start in range(0, size, width))
             for chunk in chunks:
                 with self._device_context(device):
-                    grads = self.model.batch_jacobian_tensor(chunk)
+                    grads = train_model.batch_jacobian_tensor(chunk)
                     score_grads = backend.cast(grads, preconditioned.dtype)
                     scores = backend.matmul(preconditioned, backend.transpose(score_grads))
                     if self.normalize:
@@ -448,6 +450,29 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
             ))
         return scores
 
+    def _gather_ranked_inputs(
+        self, inputs: Any, previous: Any, indices: Tensor, d_type: Optional[DType],
+    ) -> Any:
+        """Gather each input leaf from the shared chunk followed by prior per-query winners."""
+        def gather(key):
+            prior = None if previous is None else previous[key]
+            return self._gather_ranked_inputs(inputs[key], prior, indices, d_type)
+
+        if isinstance(inputs, dict):
+            return {key: gather(key) for key in inputs}
+        if isinstance(inputs, (tuple, list)):
+            return type(inputs)(gather(i) for i in range(len(inputs)))
+
+        backend = self._backend
+        values = backend.to_device(inputs, indices)
+        if d_type is not None:
+            values = backend.cast(values, d_type)
+        shape = tuple(values.shape[1:])
+        if previous is not None:
+            values = backend.concat([values, backend.reshape(previous, (-1, *shape))], axis=0)
+        selected = backend.gather_along_axis(values, backend.reshape(indices, (-1,)), axis=0)
+        return backend.reshape(selected, (*indices.shape, *shape))
+
     def _iter_query_top_k(
         self,
         dataset_to_evaluate: DatasetLike,
@@ -457,29 +482,33 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         d_type: Optional[DType],
         config: QueryBatchingConfig,
         device: Optional[str],
-    ) -> Iterator[Tuple[Tuple[Any, ...], Tensor, Tensor]]:
+    ) -> Iterator[Tuple[Tuple[Any, ...], Tensor, Any]]:
         backend = self._backend
         for queries, counts, stream in self._query_groups(dataset_to_evaluate, train_set, config, device):
             n_queries = sum(counts)
-            sorter = None
+            best_scores = samples = None
             for train_chunk, scores in stream:
                 with self._device_context(device):
-                    inputs = train_chunk[0]
-                    if sorter is None:
-                        sorter = BatchSort(
-                            tuple(inputs.shape[1:]), (n_queries, k), dtype=d_type or scores.dtype,
-                            order=order, backend=backend,
+                    width = int(scores.shape[1])
+                    if d_type is not None:
+                        scores = backend.cast(scores, d_type)
+                    candidates = scores if best_scores is None else backend.concat([scores, best_scores], axis=1)
+                    indices = backend.argsort(candidates, axis=1, descending=order == ORDER.DESCENDING)[:, :k]
+                    # The new chunk is shared. Only prior winners have a separate
+                    # block per query, so we never tile all inputs across queries.
+                    rows = indices
+                    if best_scores is not None:
+                        offsets = backend.to_device(backend.arange(0, n_queries, dtype=indices.dtype), indices)
+                        rows = indices + backend.cast(indices >= width, indices.dtype) * (
+                            offsets[:, None] * int(best_scores.shape[1])
                         )
-                    inputs = backend.to_device(inputs, scores)
-                    keys = backend.repeat(backend.expand_dims(inputs, axis=0), n_queries, axis=0)
-                    sorter.add_all(keys, scores)
-                    del keys
-            if sorter is None:
+                    samples = self._gather_ranked_inputs(train_chunk[0], samples, rows, d_type)
+                    best_scores = backend.gather_along_axis(candidates, indices, axis=1, batch_dims=1)
+            if best_scores is None or not best_scores.shape[1]:
                 raise ValueError("Query-side top_k requires a non-empty train_set.")
-            samples, scores = sorter.get()
             start = 0
             for query, n_rows in zip(queries, counts):
-                yield query, scores[start:start + n_rows], samples[start:start + n_rows]
+                yield query, best_scores[start:start + n_rows], slice_batch(samples, start, start + n_rows, n_queries)
                 start += n_rows
 
     def top_k(
@@ -491,7 +520,7 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         preconditioning_mode: Union[str, PreconditioningMode] = PreconditioningMode.TRAIN,
         query_batching_config: Optional[QueryBatchingConfig] = None,
     ) -> DatasetLike:
-        """Return the most or least influential training examples for each query."""
+        """Return the most or least influential examples; query mode returns at most ``k`` real samples."""
         if not self._query_mode(
             preconditioning_mode, query_batching_config, influence_vector_in_cache,
             load_influence_vector_ds_path, save_influence_vector_ds_path, nearest_neighbors,
