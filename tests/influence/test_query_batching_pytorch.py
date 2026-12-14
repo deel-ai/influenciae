@@ -53,6 +53,25 @@ def test_query_scores_match_train_side(ihvp_class, normalize):
     torch.testing.assert_close(samples[0, :, 0], torch.tensor([2., 1.], dtype=train[0].dtype))
 
 
+@pytest.mark.parametrize("ihvp_class", [ExactIHVP, KfacIHVP, EkfacIHVP])
+def test_query_uses_training_loss_for_training_gradients(ihvp_class):
+    dense = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        dense.weight.fill_(1)
+    training = InfluenceModel(dense, start_layer=0, loss_function=torch.nn.MSELoss(reduction="none"))
+    evaluation = InfluenceModel(dense, start_layer=0, loss_function=torch.nn.L1Loss(reduction="none"))
+    train = (torch.tensor([[2.], [1.]]), torch.tensor([[1.75], [-1.]]))
+    query = (torch.ones(1, 1), torch.zeros(1, 1))
+    calculator = FirstOrderInfluenceCalculator(evaluation, [train], ihvp_class(training, [train]))
+    # MSE gives training derivatives [1, 4], whereas L1 would reverse the ranking with [2, 1].
+    expected = calculator._estimate_individual_influence_values_from_batch(train, query)
+    _, stream = next(calculator.stream_influence_values_query_batched([query], [train]))
+    _, scores = next(stream)
+    torch.testing.assert_close(scores, expected)
+    torch.testing.assert_close(scores[:, 1], 4 * scores[:, 0])
+    assert scores[0, 0] > 0
+
+
 def test_query_counts_options_and_one_shot(monkeypatch):
     calculator, train, query = _case(ExactIHVP, True)
     counts = {"jacobian": 0, "train_apply": 0, "query_apply": 0}
@@ -338,6 +357,15 @@ def test_nested_list_inputs_preserved_on_cpu_and_nested_targets_partitioned():
     assert [len(chunk[0][0]) for chunk, _ in chunks] == [2, 1]
     torch.testing.assert_close(torch.cat([sc for _, sc in chunks], dim=1), expected)
     assert seen_types and all(t is list for t in seen_types)
+    _, ranked, samples = next(iter(calculator.bottom_k(
+        [query_list], [train_list], k=5, preconditioning_mode="query",
+        query_batching_config=QueryBatchingConfig(1, 2),
+    )))
+    scores, order = expected.sort(dim=1)
+    torch.testing.assert_close(ranked, scores)
+    assert isinstance(samples, list)
+    torch.testing.assert_close(samples[0], x1[order])
+    torch.testing.assert_close(samples[1], x2[order])
 
     class _NestedTargetModel(InfluenceModel):
         def batch_jacobian_tensor(self, batch):

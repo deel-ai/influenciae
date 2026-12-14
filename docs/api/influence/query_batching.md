@@ -8,6 +8,11 @@ computed pseudoinverse for scoring and requires a symmetric or nearly symmetric
 Hessian when supplied by the caller. Query mode cannot be combined with
 train-vector caching or a custom nearest-neighbor search.
 
+When supplying an IHVP instance, its model wrapper computes the training
+gradients. The calculator's wrapper computes the query gradients. They can use
+different losses and batch processors but must watch the same parameters in
+the same order.
+
 ```python
 from deel.influenciae.common import QueryBatchingConfig
 
@@ -33,8 +38,12 @@ batches into contiguous chunks limits the number of training Jacobian rows in
 memory at once.
 
 Pass `preconditioning_mode="query"` and `query_batching_config=config` to
-`top_k` or `bottom_k` to keep only the best or worst `k` training items per
-query. The nested `estimate_influence_values_in_batches` view supports one query
+`top_k` or `bottom_k` to keep up to `k` training items per query. If the
+training set is smaller, all its examples are returned without padding.
+Ranked inputs preserve the structure of the first training batch field
+(tensor, tuple, list or dictionary of batched tensors). Each leaf keeps its
+dtype unless `d_type` is specified and starts with the query and rank axes.
+The nested `estimate_influence_values_in_batches` view supports one query
 batch per group; use the grouped stream for larger groups.
 
 With `normalize=True`, RelatIF still applies the inverse to each training
