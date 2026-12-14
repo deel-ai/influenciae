@@ -236,6 +236,14 @@ def test_rejects_non_affine_dense_call(activation):
     with pytest.raises(ValueError, match="overrides its affine call"):
         KfacIHVP(custom_model, [(tf.eye(2), tf.eye(2))])
 
+    if activation == "linear":
+        patched = tf.keras.layers.Dense(2, kernel_initializer="ones")
+        patched_core = tf.keras.Sequential([tf.keras.layers.Input((2,)), patched])
+        patched.call = lambda x: 2 * tf.keras.layers.Dense.call(patched, x)
+        patched_model = BaseInfluenceModel(patched_core, loss_function=lambda t, p: tf.square(t - p))
+        with pytest.raises(ValueError, match="overrides its affine call"):
+            KfacIHVP(patched_model, [(tf.eye(2), tf.eye(2))])
+
 
 @pytest.mark.parametrize("parameter", ["kernel", "bias"])
 def test_rejects_uncaptured_parameter_path_and_restores_call(parameter):

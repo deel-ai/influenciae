@@ -738,6 +738,11 @@ def test_rejects_uncaptured_weight_path_and_restores_state():
     assert core.training and not core.dropout.training
     assert not core.layer._forward_hooks
 
+    patched = torch.nn.Linear(2, 2)
+    patched.forward = lambda x: 2 * torch.nn.Linear.forward(patched, x)
+    with pytest.raises(ValueError, match="overrides its affine forward"):
+        KfacIHVP(BaseInfluenceModel(patched, loss_function=torch.nn.MSELoss(reduction="none")), [(x, x)])
+
 
 def test_unused_block_singular_handling():
     class Conditional(torch.nn.Module):
