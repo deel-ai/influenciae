@@ -3,7 +3,7 @@
 # CRIAQ and ANITI - https://www.deel.ai/
 # =====================================================================================
 """Map affine blocks to the influence model's watched parameter order."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from math import prod
 from numbers import Integral
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
@@ -182,27 +182,3 @@ def assemble_flat_gradients(
         cursor = end
     parts.append(backend.zeros_like(reference[:, cursor:]))
     return backend.concat(parts, axis=1)
-
-
-def pack_partition_gradients(
-    part_grads: Tensor, layer_infos: Sequence[LayerInfo], backend: BaseBackend,
-) -> Dict[int, Tensor]:
-    """Pack a Jacobian of only the selected spans, in original watched order."""
-    spans = sorted(span for info in layer_infos for span in (info.weight_span, info.bias_span) if span is not None)
-    local = {}
-    offset = 0
-    for start, end in spans:
-        local[start, end] = (offset, offset + end - start)
-        offset += end - start
-    return {
-        info.layer_idx: pack_layer_gradient(
-            part_grads,
-            replace(
-                info,
-                weight_span=local[info.weight_span],
-                bias_span=local[info.bias_span] if info.bias_span is not None else None,
-            ),
-            backend,
-        )
-        for info in layer_infos
-    }

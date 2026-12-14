@@ -13,10 +13,6 @@ from ._kfac_layout import LayerInfo
 from .model_wrappers import BaseInfluenceModel
 
 
-def _inline_activation(layer: Any) -> bool:
-    return tf.keras.activations.serialize(layer.activation) != "linear"
-
-
 def validate_layer(info: LayerInfo) -> None:
     """Check that the configured affine call matches the extraction rules."""
     layer = info.layer
@@ -26,21 +22,24 @@ def validate_layer(info: LayerInfo) -> None:
         raise ValueError(f"Layer '{info.layer_name}' uses LoRA or quantization, unsupported by K-FAC.")
     if isinstance(layer, tf.keras.layers.Conv2D) and (layer.groups != 1 or layer.data_format != "channels_last"):
         raise ValueError(f"Layer '{info.layer_name}' requires groups=1 and channels_last for K-FAC.")
-    if _inline_activation(layer) and type(layer) not in (tf.keras.layers.Dense, tf.keras.layers.Conv2D):
-        raise ValueError(
-            f"Layer '{info.layer_name}' is a custom layer with an inline activation; use a separate layer."
-        )
+    base = tf.keras.layers.Conv2D if isinstance(layer, tf.keras.layers.Conv2D) else tf.keras.layers.Dense
+    if type(layer).call is not base.call or "call" in vars(layer) or (
+        base is tf.keras.layers.Conv2D and type(layer).convolution_op is not base.convolution_op
+    ):
+        raise ValueError(f"Layer '{info.layer_name}' overrides its affine call, unsupported by K-FAC.")
 
 
 def _preactivation(layer: Any, inputs: tf.Tensor) -> tf.Tensor:
-    kernel = tf.cast(layer.kernel, inputs.dtype)
+    # Cut only the captured parameter edges. Gradients still flow to earlier
+    # activations, and any remaining path to a watched variable is uncaptured.
+    kernel = tf.stop_gradient(tf.cast(layer.kernel, inputs.dtype))
     if isinstance(layer, tf.keras.layers.Dense):
         result = tf.linalg.matmul(inputs, kernel)
     else:
         result = tf.nn.convolution(
             inputs, kernel, strides=layer.strides, padding=layer.padding.upper(), dilations=layer.dilation_rate,
         )
-    return result if layer.bias is None else result + tf.cast(layer.bias, result.dtype)
+    return result if layer.bias is None else result + tf.stop_gradient(tf.cast(layer.bias, result.dtype))
 
 
 def true_fisher_config(loss: Any) -> Dict[str, Any]:
@@ -153,30 +152,34 @@ def capture_batch(
     """Return detached ``(activation, delta)`` pairs from one eager forward/backward."""
     recorded = []
     original_calls = []
+    watched = []
+    owners = []
     try:
-        with tf.GradientTape() as tape:
+        with tf.GradientTape(watch_accessed_variables=False) as tape:
             for info in layers:
                 layer = info.layer
-                original = layer.call
-                original_calls.append((layer, "call" in vars(layer), original))
+                parameters = [layer.kernel, layer.bias] if info.has_bias else [layer.kernel]
+                watched.extend(model.backend.normalize_weights_to_watch(parameters))
+                owners.extend([info.layer_name] * len(parameters))
+                original_calls.append(layer)
 
-                def record(*args, idx=info.layer_idx, affine=layer, call=original,
-                           inline=_inline_activation(layer), **kwargs):
+                def record(*args, idx=info.layer_idx, affine=layer, **kwargs):
                     if not tf.executing_eagerly():
                         raise RuntimeError(
                             "K-FAC capture requires eager Keras calls; remove traced @tf.function calls."
                         )
                     activation = args[0] if args else kwargs["inputs"]
-                    preact = _preactivation(affine, activation) if inline else call(*args, **kwargs)
+                    preact = _preactivation(affine, activation)
                     tape.watch(preact)
                     detached = tf.stop_gradient(activation)
                     if offload_activations_to_cpu:
                         detached = model.backend.to_cpu(detached)
                     recorded.append((idx, detached, preact))
-                    return affine.activation(preact) if inline else preact
+                    return affine.activation(preact)
 
                 layer.call = record
 
+            tape.watch(watched)
             predictions = model.model(inputs, training=False)
             if fisher_config is None:
                 loss = (model.loss_function(targets, predictions) if sample_weight is None
@@ -185,18 +188,21 @@ def capture_batch(
             else:
                 total = _sampled_nll(model, predictions, targets, sample_weight, fisher_config)
 
-        deltas = tape.gradient(total, [item[2] for item in recorded])
+        deltas, residuals = tape.gradient(total, ([item[2] for item in recorded], watched))
+        for name, residual in zip(owners, residuals):
+            if residual is not None:
+                raise RuntimeError(
+                    f"Watched layer '{name}' contributes outside a captured affine invocation. "
+                    "Use eager Keras calls and access parameters only through their layer."
+                )
         captures: Dict[int, List[Tuple[tf.Tensor, tf.Tensor]]] = defaultdict(list)
         for (idx, activation, preact), delta in zip(recorded, deltas):
             delta = tf.zeros_like(preact) if delta is None else tf.stop_gradient(delta)
             captures[idx].append((activation, model.backend.to_cpu(delta) if offload_activations_to_cpu else delta))
         return captures
     finally:
-        for layer, had_instance_call, original in original_calls:
-            if had_instance_call:
-                layer.call = original
-            else:
-                del layer.call
+        for layer in original_calls:
+            del layer.call
 
 
 def invocation_rows(

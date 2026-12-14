@@ -13,7 +13,7 @@ from deel.influenciae.common import (
     BaseInfluenceModel, EkfacIHVP, EkfacIHVPFactory, IHVPCalculator, KfacIHVP, KfacIHVPFactory,
 )
 from deel.influenciae.common._kfac_layout import (
-    LayerParameterMap, assemble_flat_gradients, pack_layer_gradient, pack_partition_gradients, unpack_layer_gradient,
+    LayerParameterMap, assemble_flat_gradients, pack_layer_gradient, unpack_layer_gradient,
 )
 from deel.influenciae.influence import SecondOrderInfluenceCalculator
 
@@ -24,7 +24,7 @@ def _apply_ihvp(ihvp, grads):
     return tf.transpose(ihvp._compute_ihvp_single_batch((grads,), use_gradient=False))
 
 
-def test_layout_partition_packing_and_unwatched_bias():
+def test_layout_packing_and_unwatched_bias():
     conv = tf.keras.layers.Conv2D(2, 2, use_bias=False)
     norm = tf.keras.layers.LayerNormalization()
     dense1 = tf.keras.layers.Dense(2)
@@ -52,14 +52,6 @@ def test_layout_partition_packing_and_unwatched_bias():
     for start, end in layout.unmapped_spans:
         expected[:, start:end] = 0
     np.testing.assert_array_equal(assemble_flat_gradients(parts, grads, wrapped.backend), expected)
-
-    subset = [by_layer[conv], by_layer[dense2]]
-    spans = sorted(span for info in subset for span in (info.weight_span, info.bias_span) if span is not None)
-    part_grads = tf.concat([grads[:, start:end] for start, end in spans], axis=1)
-    packed = pack_partition_gradients(part_grads, subset, wrapped.backend)
-    assert set(packed) == {info.layer_idx for info in subset}
-    for info in subset:
-        np.testing.assert_array_equal(packed[info.layer_idx], pack_layer_gradient(grads, info, wrapped.backend))
 
 
 def test_reordered_watched_spans():
@@ -231,13 +223,40 @@ def test_keras_inline_activation_matches_separate_activation():
         atol=1e-10,
     )
 
-    class CustomInlineDense(tf.keras.layers.Dense):
-        pass
+@pytest.mark.parametrize("activation", ["linear", "relu"])
+def test_rejects_non_affine_dense_call(activation):
+    class DoubleDense(tf.keras.layers.Dense):
+        def call(self, inputs):
+            return 2 * super().call(inputs)
 
-    custom = tf.keras.Sequential([tf.keras.layers.Input((2,)), CustomInlineDense(2, activation="relu")])
+    custom = tf.keras.Sequential([
+        tf.keras.layers.Input((2,)), DoubleDense(2, activation=activation, kernel_initializer="ones"),
+    ])
     custom_model = BaseInfluenceModel(custom, loss_function=lambda t, p: tf.square(t - p))
-    with pytest.raises(ValueError, match="inline activation"):
+    with pytest.raises(ValueError, match="overrides its affine call"):
         KfacIHVP(custom_model, [(tf.eye(2), tf.eye(2))])
+
+
+@pytest.mark.parametrize("parameter", ["kernel", "bias"])
+def test_rejects_uncaptured_parameter_path_and_restores_call(parameter):
+    class DirectUse(tf.keras.Model):
+        def __init__(self):
+            super().__init__()
+            self.dense = tf.keras.layers.Dense(1, kernel_initializer="ones")
+
+        def call(self, inputs):
+            output = self.dense(inputs)
+            extra = inputs @ self.dense.kernel if parameter == "kernel" else self.dense.bias
+            return output + extra
+
+    core = DirectUse()
+    x = tf.constant([[1.], [2.]])
+    expected = core(x)
+    model = BaseInfluenceModel(core, loss_function=lambda y, f: tf.square(y - f))
+    with pytest.raises(RuntimeError, match="outside a captured affine"):
+        EkfacIHVP(model, [(x, tf.zeros_like(x))])
+    assert "call" not in vars(core.dense)
+    np.testing.assert_array_equal(core(x), expected)
 
 
 def test_precision_enforcement_and_eval_mode_restoration():
