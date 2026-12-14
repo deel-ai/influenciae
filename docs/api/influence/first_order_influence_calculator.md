@@ -30,73 +30,27 @@ PyTorch losses, gradients and Jacobians align sample weights from the leading ba
 per-example, and shared leading-singleton weights are supported. Weights must
 broadcast into the unreduced loss shape without expanding it.
 
-## K-FAC
+## Choosing a curvature approximation
 
-Select `ihvp_calculator="kfac"` or pass `KfacIHVPFactory(damping=...)` to
-approximate curvature with an empirical Fisher block for each watched
-`Dense`/`Linear` and standard `Conv2D`/`Conv2d` layer. Other watched parameters
-contribute zero. Grouped and depthwise convolutions, Conv1d, and recurrent layers
-are outside this approximation. Keras convolutions must use channels-last data.
+`FirstOrderInfluenceCalculator` delegates $H_{\hat{\theta}}^{-1} v$ to an
+`InverseHessianVectorProduct` calculator (`ihvp_calculator`). Choose an approximation based on the
+number of watched parameters and how many samples you need to score:
 
-Access watched kernels and biases through their affine layer, not directly in
-the forward pass. Overridden affine calls are unsupported. Repeated calls to
-the same layer are supported.
+| Method | Selector (`ihvp_calculator`) | Curvature model | Scaling trade-off | Query mode (`preconditioning_mode="query"`) |
+| :--- | :--- | :--- | :--- | :--- |
+| Exact | `"exact"`, `IHVPCalculator.Exact`, `ExactIHVPFactory` | Full Hessian pseudoinverse | $O(P^2)$ memory, $O(P^3)$ inversion; best for small parameter subsets | Supported (requires square, symmetric/nearly symmetric matrix if supplied) |
+| CGD | `"cgd"`, `IHVPCalculator.Cgd`, `CGDIHVPFactory` | Iterative conjugate gradient on exact HVPs | Low memory; solves per batch (slow when scoring many points) | Not supported |
+| LiSSA | `"lissa"`, `IHVPCalculator.Lissa`, `LissaIHVPFactory` | Iterative Neumann series on exact HVPs | Low memory; requires tuning `damping` and `scale`, solves per batch | Not supported |
+| K-FAC | `"kfac"`, `IHVPCalculator.Kfac`, `KfacIHVPFactory` | Block-diagonal Kronecker Fisher on watched affine layers | One pass per layer partition; fast, reusable fixed inverse (with v4 checkpoints) | Supported (self-adjoint) |
+| EK-FAC | `"ekfac"`, `IHVPCalculator.Ekfac`, `EkfacIHVPFactory` | K-FAC eigenbasis with per-example corrected spectrum | Adds one correction pass per partition; tighter diagonal spectrum than K-FAC | Supported (self-adjoint) |
 
-Use eager Keras calls for fitting and evaluation mode for stateful models during
-scoring. Fitting uses evaluation behavior and restores the caller's model state.
-The fit accepts float32 and float64. `target_layers` selects indices in
-`layer_collection="top_level"` (default) or `"recursive"` traversal.
-`module_partition_size` bounds capture to a subset of layers at the cost of
-replaying the dataset. With damping set to zero, `singular_block_policy` controls
-whether unresolved directions are projected to zero (`"zero"`) or raise (`"raise"`).
-K-FAC is available for first-order scoring.
+Keep curvature selection and scoring direction distinct:
 
-## EK-FAC
-
-Select `ihvp_calculator="ekfac"` or use `EkfacIHVPFactory`. EK-FAC fits the same
-Kronecker eigenbasis and then replays a re-iterable dataset to estimate the
-mean squared per-example gradient in that basis. Repeated calls and positions
-contribute to each example before squaring. `n_ekfac_samples` optionally limits
-this pass to a prefix. Raw activation and derivative covariance matrices are
-released after constructing the inverse.
-
-The default is `damping_mode="scalar"` with `damping=1e-4`. With
-`damping_mode="relative"`, the default is `0.1` times the mean corrected
-eigenvalue of each block. A zero-curvature block under relative damping follows
-`singular_block_policy`.
-
-## Fisher estimates and sample weights
-
-The default `fisher_type="empirical"` differentiates the weighted loss on
-observed targets and excludes positions with zero weight from activation
-averages. `fisher_type="true"` draws a target from the predictive distribution
-and differentiates its negative log likelihood. It supports unit-variance
-Gaussian (MSE), categorical cross entropy, and Bernoulli binary cross entropy,
-with logits or probabilities as configured by the loss. Loss options such as
-class weights and label smoothing are unsupported.
-
-The sampled score scales by the square root of the weight, so its second
-moment is linear in the weight. Activation averages also use linear weights in
-this mode. Weights must be finite and non-negative. Both modes use position
-weights for activation statistics only when their axes match the invocation.
-Seed with `torch.manual_seed` or `tf.random.set_seed` for reproducible sampling
-under a fixed dataset and layer partition order.
-
-## Factor checkpoints
-
-Set `factors_path` to write the fitted factors to a v4 checkpoint directory.
-When the directory already contains a compatible checkpoint, the IHVP can
-load it without accessing `train_dataset`; the dataset may be `None`. Damping
-and singular handling are applied after loading, so one checkpoint supports
-multiple damping settings.
-
-Compatibility checks cover watched layout, Fisher options, and each required
-tensor. They do not compare model parameter values, custom loss code, or data
-identity. Use `overwrite_factors=True` to recompute a recognized checkpoint.
-Replacement is validated before publishing and restores the previous checkpoint
-if publication fails. Unrelated files are never replaced.
-
-For dense query-side scoring and ranking, see [Query batching](query_batching.md).
+- **[K-FAC and EK-FAC](kfac.md)** change the curvature approximation $P \approx H_{\hat{\theta}}^{-1}$
+  (factor fitting, empirical vs. true Fisher, damping, and reusable v4 checkpoints).
+- **[Query Batching](query_batching.md)** changes *where* a fixed inverse $P$ is applied
+  (`preconditioning_mode="query"`), preserving the mathematical score for that inverse while
+  avoiding stored training influence vectors.
 
 ## Notebooks
 
