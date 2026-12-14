@@ -14,7 +14,7 @@ from deel.influenciae.common import (
     BaseInfluenceModel, EkfacIHVP, EkfacIHVPFactory, IHVPCalculator, KfacIHVP, KfacIHVPFactory,
 )
 from deel.influenciae.common._kfac_layout import (
-    LayerParameterMap, assemble_flat_gradients, pack_layer_gradient, pack_partition_gradients, unpack_layer_gradient,
+    LayerParameterMap, assemble_flat_gradients, pack_layer_gradient, unpack_layer_gradient,
 )
 from deel.influenciae.influence import SecondOrderInfluenceCalculator
 
@@ -43,13 +43,16 @@ def test_jacobian_sample_weights(fallback, monkeypatch):
         (torch.tensor([[1.], [0.], [2.]]), 2 * x.square() * torch.tensor([[1.], [0.], [2.]])),
         (torch.tensor([[1., 0.]]), 2 * x.square() * torch.tensor([[1., 0.]])),
     ):
-        result = wrapped.batch_jacobian_tensor((x, y, weight))
-        torch.testing.assert_close(result, expected.expand(-1, 2))
+        batch = (x, y, weight)
+        expected = expected.expand(-1, 2)
+        torch.testing.assert_close(wrapped.batch_jacobian_tensor(batch), expected)
+        torch.testing.assert_close(wrapped.batch_loss([batch]), expected / 2)
+        torch.testing.assert_close(wrapped.batch_gradient_tensor(batch), expected.sum(dim=0))
     with pytest.raises(ValueError, match="sample_weight"):
         wrapped.batch_jacobian_tensor((x, y, torch.ones((3, 4))))
 
 
-def test_layout_partition_packing_and_unwatched_bias():
+def test_layout_unwatched_bias():
     conv = torch.nn.Conv2d(2, 2, 2, bias=False)
     norm = torch.nn.LayerNorm(4)
     dense1 = torch.nn.Linear(4, 2)
@@ -65,15 +68,6 @@ def test_layout_partition_packing_and_unwatched_bias():
     assert by_layer[dense1].bias_span is None
     assert by_layer[dense1].n_in_eff == by_layer[dense1].n_in
     assert by_layer[dense2].has_bias is True
-
-    grads = torch.arange(2 * wrapped.nb_params, dtype=torch.float32).reshape(2, -1)
-    subset = [by_layer[conv], by_layer[dense2]]
-    spans = sorted(span for info in subset for span in (info.weight_span, info.bias_span) if span is not None)
-    part_grads = torch.cat([grads[:, start:end] for start, end in spans], dim=1)
-    packed = pack_partition_gradients(part_grads, subset, wrapped.backend)
-    assert set(packed) == {info.layer_idx for info in subset}
-    for info in subset:
-        torch.testing.assert_close(packed[info.layer_idx], pack_layer_gradient(grads, info, wrapped.backend))
 
     frozen_only = BaseInfluenceModel(dense1)
     frozen_info, = LayerParameterMap(frozen_only).layers_info

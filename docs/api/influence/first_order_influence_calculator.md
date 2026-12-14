@@ -26,7 +26,7 @@ training points (or groups) on other test points (or groups).
 It also implements the RelatIF technique, which can be computed by setting the `normalize` attribute
 to `True`.
 
-PyTorch Jacobians align sample weights from the leading batch axis. Scalar,
+PyTorch losses, gradients and Jacobians align sample weights from the leading batch axis. Scalar,
 per-example, and shared leading-singleton weights are supported. Weights must
 broadcast into the unreduced loss shape without expanding it.
 
@@ -37,6 +37,10 @@ approximate curvature with an empirical Fisher block for each watched
 `Dense`/`Linear` and standard `Conv2D`/`Conv2d` layer. Other watched parameters
 contribute zero. Grouped and depthwise convolutions, Conv1d, and recurrent layers
 are outside this approximation. Keras convolutions must use channels-last data.
+
+Access watched kernels and biases through their affine layer, not directly in
+the forward pass. Overridden affine calls are unsupported. Repeated calls to
+the same layer are supported.
 
 Use eager Keras calls for fitting and evaluation mode for stateful models during
 scoring. Fitting uses evaluation behavior and restores the caller's model state.

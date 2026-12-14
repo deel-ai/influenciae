@@ -316,7 +316,7 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         loss = loss_function(predictions, targets)
 
         if sample_weight is not None:
-            loss = loss * sample_weight
+            loss = loss * self.broadcast_sample_weight(loss, sample_weight)
 
         return loss
 
@@ -377,12 +377,7 @@ class PyTorchBackend(BaseBackend):  # pylint: disable=too-many-public-methods
         """Compute the gradient of the loss with respect to weights."""
         model.zero_grad()
 
-        predictions = model(inputs)
-        loss = loss_function(predictions, targets)
-
-        if sample_weight is not None:
-            loss = loss * sample_weight
-
+        loss = self.compute_loss(model, loss_function, inputs, targets, sample_weight)
         loss = self.ensure_per_sample_loss(loss).sum()
         loss.backward()
 
