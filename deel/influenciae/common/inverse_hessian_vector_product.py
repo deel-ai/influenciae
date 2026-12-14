@@ -82,17 +82,55 @@ class InverseHessianVectorProduct(ABC):
 
     @property
     def supports_query_preconditioning(self) -> bool:
-        """Whether the calculator supports applying a fixed inverse on the query side."""
+        """
+        Whether this calculator exposes a fixed inverse suitable for query-side preconditioning.
+
+        Returns
+        -------
+        supported
+            ``True`` when ``precondition_gradient`` and ``precondition_query_gradient`` can be
+            called to score queries without storing training influence vectors; ``False`` by
+            default (e.g., for iterative solvers such as CGD and LiSSA).
+        """
         return False
 
     def precondition_gradient(self, gradient: Tensor) -> Tensor:
-        """Apply the inverse to flat gradient rows of shape ``(batch, nb_params)``."""
+        """
+        Apply the fixed inverse curvature operator ``P`` to flat gradient rows.
+
+        Parameters
+        ----------
+        gradient
+            Flat gradient tensor of shape ``(batch, nb_params)`` in watched parameter order.
+
+        Returns
+        -------
+        preconditioned
+            Tensor of shape ``(batch, nb_params)`` containing ``(P @ gradient.T).T``.
+            Raises ``NotImplementedError`` if ``supports_query_preconditioning`` is ``False``.
+        """
         if not self.supports_query_preconditioning:
             raise NotImplementedError("This IHVP does not support query-side preconditioning.")
         return self.backend.transpose(self._compute_ihvp_single_batch((gradient,), use_gradient=False))
 
     def precondition_query_gradient(self, gradient: Tensor) -> Tensor:
-        """Apply the adjoint inverse to flat gradient rows for query-side scoring."""
+        """
+        Apply the adjoint inverse ``P.T`` to flat query gradient rows for query-side scoring.
+
+        Defaults to ``precondition_gradient`` for self-adjoint operators (``P.T == P``).
+
+        Parameters
+        ----------
+        gradient
+            Flat query gradient tensor of shape ``(batch, nb_params)`` in watched parameter
+            order.
+
+        Returns
+        -------
+        preconditioned
+            Tensor of shape ``(batch, nb_params)`` containing ``(P.T @ gradient.T).T``.
+            Raises ``NotImplementedError`` if ``supports_query_preconditioning`` is ``False``.
+        """
         return self.precondition_gradient(gradient)
 
     def compute_ihvp(self, group: DatasetLike, use_gradient: bool = True) -> DatasetLike:
@@ -220,6 +258,19 @@ class ExactIHVP(InverseHessianVectorProduct):
 
     @property
     def supports_query_preconditioning(self) -> bool:
+        """
+        Whether this ``ExactIHVP`` instance supports query-side preconditioning.
+
+        Always ``True`` when the Hessian was computed from ``train_dataset``. When
+        ``train_hessian`` was supplied directly by the caller, returns ``True`` only if the
+        supplied matrix is 2-D, square, and symmetric or nearly symmetric
+        (``np.allclose(H, H.T, rtol=1e-5, atol=1e-6)``).
+
+        Returns
+        -------
+        supported
+            ``True`` if query-side scoring is permitted on this instance.
+        """
         # A supplied matrix hasn't necessarily come from a Hessian computation.
         if self.hessian is None:
             return True
@@ -229,11 +280,44 @@ class ExactIHVP(InverseHessianVectorProduct):
         return bool(np.allclose(hessian, hessian.T, rtol=1e-5, atol=1e-6))
 
     def precondition_gradient(self, gradient: Tensor) -> Tensor:
+        """
+        Apply the computed Hessian pseudoinverse ``P`` to flat gradient rows.
+
+        Parameters
+        ----------
+        gradient
+            Flat gradient tensor of shape ``(batch, nb_params)`` in watched parameter order.
+
+        Returns
+        -------
+        preconditioned
+            Tensor of shape ``(batch, nb_params)`` containing ``(P @ gradient.T).T`` in the
+            dtype of ``inv_hessian``.
+        """
         backend = self.backend
         rows = backend.cast(gradient, backend.get_dtype(self.inv_hessian))
         return backend.transpose(backend.matmul(self.inv_hessian, backend.transpose(rows)))
 
     def precondition_query_gradient(self, gradient: Tensor) -> Tensor:
+        """
+        Apply the transpose ``P.T`` of the computed pseudoinverse to flat query gradient rows.
+
+        Uses ``gradient @ inv_hessian`` rather than ``(inv_hessian @ gradient.T).T`` so that
+        query-side scores match train-side scores even when the numerical pseudoinverse of a
+        nearly symmetric Hessian is not exactly symmetric.
+
+        Parameters
+        ----------
+        gradient
+            Flat query gradient tensor of shape ``(batch, nb_params)`` in watched parameter
+            order.
+
+        Returns
+        -------
+        preconditioned
+            Tensor of shape ``(batch, nb_params)`` containing ``gradient @ inv_hessian`` in
+            the dtype of ``inv_hessian``.
+        """
         backend = self.backend
         rows = backend.cast(gradient, backend.get_dtype(self.inv_hessian))
         # A pseudoinverse of a nearly symmetric Hessian can be far from symmetric.
@@ -918,10 +1002,52 @@ def _fit_or_load_kronecker(
 
 
 class KfacIHVP(InverseHessianVectorProduct):
-    """K-FAC inverse on the model's watched affine parameters.
+    """
+    K-FAC block-diagonal Kronecker Fisher inverse on watched affine parameters.
 
-    The selected Dense/Linear and standard Conv2D/Conv2d blocks approximate
-    curvature with a Kronecker product. Unmapped parameters produce zeros.
+    Approximates curvature with independent ``G ⊗ A`` blocks for watched ``Dense``/``Linear``
+    and standard ``Conv2D``/``Conv2d`` layers (leaving unmapped watched parameters as zeros).
+    Self-adjoint and compatible with query-side preconditioning; does not implement
+    ``compute_hvp`` and is rejected by ``SecondOrderInfluenceCalculator``.
+
+    Parameters
+    ----------
+    model
+        A model implementing the ``BaseInfluenceModel`` / ``InfluenceModel`` interface
+        (``float32`` or ``float64`` weights; eager Keras calls or PyTorch modules outside
+        ``torch.inference_mode()``).
+    train_dataset
+        Batched training dataset used to fit activation and derivative covariances. May be
+        ``None`` when reloading a compatible v4 checkpoint from ``factors_path`` with
+        ``overwrite_factors=False``. Multi-partition fits require a re-iterable dataset.
+    damping
+        Finite, non-negative scalar added to each block's Kronecker eigenvalue spectrum before
+        inversion. Defaults to ``1e-4``. Applied after checkpoint loading.
+    target_layers
+        Optional list of distinct layer indices within ``layer_collection`` to fit. If
+        ``None``, selects all watched supported affine layers in the collection.
+    fisher_type
+        Curvature estimator: ``"empirical"`` (default, weighted loss on observed targets) or
+        ``"true"`` (sampled negative log-likelihood from an exact supported built-in loss).
+    module_partition_size
+        Optional positive integer bounding how many selected layers are captured per scan over
+        ``train_dataset``. If ``None``, captures all selected layers in one pass.
+    offload_activations_to_cpu
+        If ``True``, offloads captured activations and preactivation derivatives to CPU during
+        accumulation to trade host-device transfer overhead for lower accelerator memory.
+        Defaults to ``False``.
+    layer_collection
+        Layer traversal order: ``"top_level"`` (default) or ``"recursive"``.
+    factors_path
+        Optional directory path for saving or reloading v4 factor checkpoints. If ``None``,
+        disk persistence is disabled. Unrelated non-empty directories are rejected.
+    overwrite_factors
+        If ``True``, recomputes and atomically replaces an existing recognized checkpoint at
+        ``factors_path`` after validating the replacement. Defaults to ``False``.
+    singular_block_policy
+        Policy for zero or subnormal damped eigenvalues (e.g., when ``damping=0``): ``"zero"``
+        (default, projects unresolved directions to zero) or ``"raise"`` (raises ``ValueError``).
+        Applied after checkpoint loading.
     """
 
     def __init__(
@@ -967,9 +1093,30 @@ class KfacIHVP(InverseHessianVectorProduct):
 
     @property
     def supports_query_preconditioning(self) -> bool:
+        """
+        Return ``True`` because the K-FAC block inverse is fixed and self-adjoint.
+
+        Returns
+        -------
+        supported
+            Always ``True``.
+        """
         return True
 
     def precondition_gradient(self, gradient: Tensor) -> Tensor:
+        """
+        Apply the self-adjoint K-FAC inverse to flat gradient rows.
+
+        Parameters
+        ----------
+        gradient
+            Flat gradient tensor of shape ``(batch, nb_params)`` in watched parameter order.
+
+        Returns
+        -------
+        preconditioned
+            Tensor of shape ``(batch, nb_params)`` with zero entries on unmapped spans.
+        """
         return self._operator.apply_flat(gradient)
 
     def _compute_hvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
@@ -977,10 +1124,60 @@ class KfacIHVP(InverseHessianVectorProduct):
 
 
 class EkfacIHVP(InverseHessianVectorProduct):
-    """EK-FAC inverse with a per-example spectrum correction.
+    """
+    EK-FAC block-diagonal inverse with a per-example corrected eigenvalue spectrum.
 
-    Scalar damping defaults to 1e-4. Relative damping defaults to 0.1 times
-    each block's mean corrected eigenvalue.
+    Fits the K-FAC eigenbasis ``(Q_A, Q_G)`` on watched affine layers and replays a
+    re-iterable dataset to estimate the mean squared rotated per-example gradient before
+    releasing raw ``A`` and ``G`` matrices. Self-adjoint and compatible with query-side
+    preconditioning; does not implement ``compute_hvp`` and is rejected by
+    ``SecondOrderInfluenceCalculator``.
+
+    Parameters
+    ----------
+    model
+        A model implementing the ``BaseInfluenceModel`` / ``InfluenceModel`` interface
+        (``float32`` or ``float64`` weights; eager Keras calls or PyTorch modules outside
+        ``torch.inference_mode()``).
+    train_dataset
+        Re-iterable batched training dataset used to fit the Kronecker eigenbasis and
+        corrected spectrum. May be ``None`` when reloading a compatible v4 checkpoint from
+        ``factors_path`` with ``overwrite_factors=False``.
+    damping
+        Optional finite, non-negative damping value applied after loading or fitting. If
+        ``None``, defaults to ``1e-4`` when ``damping_mode="scalar"`` or ``0.1`` (times each
+        block's mean corrected eigenvalue) when ``damping_mode="relative"``.
+    target_layers
+        Optional list of distinct layer indices within ``layer_collection`` to fit. If
+        ``None``, selects all watched supported affine layers in the collection.
+    n_ekfac_samples
+        Optional positive integer limiting only EK-FAC's spectrum-correction pass to a prefix
+        of examples. If ``None``, the full dataset is used for the correction pass.
+    fisher_type
+        Curvature estimator: ``"empirical"`` (default, weighted loss on observed targets) or
+        ``"true"`` (sampled negative log-likelihood from an exact supported built-in loss).
+    module_partition_size
+        Optional positive integer bounding how many selected layers are captured per pass over
+        ``train_dataset`` (each partition scans once for K-FAC and once for EK-FAC correction).
+        If ``None``, all selected layers are captured together.
+    offload_activations_to_cpu
+        If ``True``, offloads captured activations and preactivation derivatives to CPU during
+        accumulation. Defaults to ``False``.
+    layer_collection
+        Layer traversal order: ``"top_level"`` (default) or ``"recursive"``.
+    factors_path
+        Optional directory path for saving or reloading v4 factor checkpoints. If ``None``,
+        disk persistence is disabled. Unrelated non-empty directories are rejected.
+    overwrite_factors
+        If ``True``, recomputes and atomically replaces an existing recognized checkpoint at
+        ``factors_path`` after validating the replacement. Defaults to ``False``.
+    damping_mode
+        Damping schedule: ``"scalar"`` (default, adds ``damping`` directly) or ``"relative"``
+        (adds ``damping * mean(Lambda_corrected)`` per block). Applied after checkpoint loading.
+    singular_block_policy
+        Policy for zero or subnormal damped eigenvalues (including zero-curvature blocks under
+        relative damping): ``"zero"`` (default, projects unresolved directions to zero) or
+        ``"raise"`` (raises ``ValueError``). Applied after checkpoint loading.
     """
 
     def __init__(
@@ -1039,9 +1236,30 @@ class EkfacIHVP(InverseHessianVectorProduct):
 
     @property
     def supports_query_preconditioning(self) -> bool:
+        """
+        Return ``True`` because the EK-FAC block inverse is fixed and self-adjoint.
+
+        Returns
+        -------
+        supported
+            Always ``True``.
+        """
         return True
 
     def precondition_gradient(self, gradient: Tensor) -> Tensor:
+        """
+        Apply the self-adjoint EK-FAC inverse to flat gradient rows.
+
+        Parameters
+        ----------
+        gradient
+            Flat gradient tensor of shape ``(batch, nb_params)`` in watched parameter order.
+
+        Returns
+        -------
+        preconditioned
+            Tensor of shape ``(batch, nb_params)`` with zero entries on unmapped spans.
+        """
         return self._operator.apply_flat(gradient)
 
     def _compute_hvp_single_batch(self, group_batch: Tuple[Tensor, ...], use_gradient: bool = True) -> Tensor:
@@ -1050,7 +1268,11 @@ class EkfacIHVP(InverseHessianVectorProduct):
 
 class IHVPCalculator(Enum):
     """
-    Inverse Hessian Vector Product Calculator interface.
+    Inverse Hessian Vector Product Calculator selector enum.
+
+    Members map method names to their IHVP classes: ``Exact`` (``ExactIHVP``), ``Cgd``
+    (``ConjugateGradientDescentIHVP``), ``Lissa`` (``LissaIHVP``), ``Kfac`` (``KfacIHVP``),
+    and ``Ekfac`` (``EkfacIHVP``).
     """
     Exact = ExactIHVP
     Cgd = ConjugateGradientDescentIHVP
@@ -1061,18 +1283,18 @@ class IHVPCalculator(Enum):
     @staticmethod
     def from_string(ihvp_calculator: str) -> 'IHVPCalculator':
         """
-        Restore an IHVPCalculator from string.
+        Resolve an ``IHVPCalculator`` enum member from its lowercase method name.
 
         Parameters
         ----------
         ihvp_calculator
-            String indicated the method use to compute the inverse hessian vector product,
-            e.g 'exact' or 'cgd'.
+            Lowercase method name: ``'exact'``, ``'cgd'``, ``'lissa'``, ``'kfac'``, or
+            ``'ekfac'``. Unrecognized strings raise ``AssertionError``.
 
         Returns
         -------
-        ivhp_calculator
-            IHVPCalculator object.
+        ihvp_calculator
+            Matching ``IHVPCalculator`` enum member.
         """
         calculators = {method.name.lower(): method for method in IHVPCalculator}
         assert ihvp_calculator in calculators, f"Supported inverse Hessian calculators: {', '.join(calculators)}."

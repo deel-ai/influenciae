@@ -44,8 +44,11 @@ class BaseGroupInfluenceCalculator:
         A batched dataset containing the training dataset over which we will estimate the
         inverse-hessian-vector product.
     ihvp_calculator
-        Either a string containing the IHVP method ('exact' or 'cgd'), an IHVPCalculator
-        object or an InverseHessianVectorProduct object.
+        IHVP selector or fitted instance: a string (``'exact'``, ``'cgd'``, ``'lissa'``,
+        ``'kfac'``, or ``'ekfac'``), an ``IHVPCalculator`` enum member, an
+        ``InverseHessianVectorProductFactory``, or a fitted ``InverseHessianVectorProduct``
+        instance. ``'kfac'`` and ``'ekfac'`` are supported for first-order influence only and
+        rejected by ``SecondOrderInfluenceCalculator``.
     n_samples_for_hessian
         An integer indicating the amount of samples to take from the provided train dataset.
     shuffle_buffer_size
