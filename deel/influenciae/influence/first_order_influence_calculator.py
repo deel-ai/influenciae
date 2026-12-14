@@ -451,27 +451,40 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         return scores
 
     def _gather_ranked_inputs(
-        self, inputs: Any, previous: Any, indices: Tensor, d_type: Optional[DType],
+        self,
+        inputs: Any,
+        previous: Any,
+        indices: Tensor,
+        width: int,
+        prev_k: int,
+        d_type: Optional[DType],
     ) -> Any:
-        """Gather each input leaf from the shared chunk followed by prior per-query winners."""
-        def gather(key):
-            prior = None if previous is None else previous[key]
-            return self._gather_ranked_inputs(inputs[key], prior, indices, d_type)
-
-        if isinstance(inputs, dict):
-            return {key: gather(key) for key in inputs}
-        if isinstance(inputs, (tuple, list)):
-            return type(inputs)(gather(i) for i in range(len(inputs)))
-
+        """Gather each input leaf from ``[new_chunk, *prior_winners_per_query]``."""
         backend = self._backend
-        values = backend.to_device(inputs, indices)
-        if d_type is not None:
-            values = backend.cast(values, d_type)
-        shape = tuple(values.shape[1:])
-        if previous is not None:
-            values = backend.concat([values, backend.reshape(previous, (-1, *shape))], axis=0)
-        selected = backend.gather_along_axis(values, backend.reshape(indices, (-1,)), axis=0)
-        return backend.reshape(selected, (*indices.shape, *shape))
+        rows = indices
+        if previous is not None and prev_k:
+            # New chunk rows are shared across queries; prior winners sit in per-query blocks after them.
+            offsets = backend.to_device(backend.arange(0, int(indices.shape[0]), dtype=indices.dtype), indices)
+            rows = indices + backend.cast(indices >= width, indices.dtype) * (offsets[:, None] * prev_k)
+        flat_rows = backend.reshape(rows, (-1,))
+
+        def gather(current: Any, prior: Any) -> Any:
+            if isinstance(current, dict):
+                return {key: gather(current[key], None if prior is None else prior[key]) for key in current}
+            if isinstance(current, (tuple, list)):
+                priors = (None,) * len(current) if prior is None else prior
+                return type(current)(gather(item, prev_item) for item, prev_item in zip(current, priors))
+
+            values = backend.to_device(current, rows)
+            if d_type is not None:
+                values = backend.cast(values, d_type)
+            shape = tuple(values.shape[1:])
+            if prior is not None:
+                values = backend.concat([values, backend.reshape(prior, (-1, *shape))], axis=0)
+            selected = backend.gather_along_axis(values, flat_rows, axis=0)
+            return backend.reshape(selected, (*rows.shape, *shape))
+
+        return gather(inputs, previous)
 
     def _iter_query_top_k(
         self,
@@ -490,19 +503,12 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
             for train_chunk, scores in stream:
                 with self._device_context(device):
                     width = int(scores.shape[1])
+                    prev_k = 0 if best_scores is None else int(best_scores.shape[1])
                     if d_type is not None:
                         scores = backend.cast(scores, d_type)
                     candidates = scores if best_scores is None else backend.concat([scores, best_scores], axis=1)
                     indices = backend.argsort(candidates, axis=1, descending=order == ORDER.DESCENDING)[:, :k]
-                    # The new chunk is shared. Only prior winners have a separate
-                    # block per query, so we never tile all inputs across queries.
-                    rows = indices
-                    if best_scores is not None:
-                        offsets = backend.to_device(backend.arange(0, n_queries, dtype=indices.dtype), indices)
-                        rows = indices + backend.cast(indices >= width, indices.dtype) * (
-                            offsets[:, None] * int(best_scores.shape[1])
-                        )
-                    samples = self._gather_ranked_inputs(train_chunk[0], samples, rows, d_type)
+                    samples = self._gather_ranked_inputs(train_chunk[0], samples, indices, width, prev_k, d_type)
                     best_scores = backend.gather_along_axis(candidates, indices, axis=1, batch_dims=1)
             if best_scores is None or not best_scores.shape[1]:
                 raise ValueError("Query-side top_k requires a non-empty train_set.")
