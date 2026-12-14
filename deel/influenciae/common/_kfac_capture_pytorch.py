@@ -23,10 +23,12 @@ def validate_layer(info: LayerInfo) -> None:
             raise ValueError(f"Layer '{info.layer_name}' requires groups=1 and zero padding for K-FAC.")
         is_affine = (
             type(layer).forward is nn.Conv2d.forward
+            and "forward" not in vars(layer)
             and type(layer)._conv_forward is nn.Conv2d._conv_forward  # pylint: disable=protected-access
+            and "_conv_forward" not in vars(layer)
         )
     else:
-        is_affine = type(layer).forward is nn.Linear.forward
+        is_affine = type(layer).forward is nn.Linear.forward and "forward" not in vars(layer)
     if not is_affine:
         raise ValueError(f"Layer '{info.layer_name}' overrides its affine forward, unsupported by K-FAC.")
 

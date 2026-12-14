@@ -24,7 +24,8 @@ def validate_layer(info: LayerInfo) -> None:
         raise ValueError(f"Layer '{info.layer_name}' requires groups=1 and channels_last for K-FAC.")
     base = tf.keras.layers.Conv2D if isinstance(layer, tf.keras.layers.Conv2D) else tf.keras.layers.Dense
     if type(layer).call is not base.call or "call" in vars(layer) or (
-        base is tf.keras.layers.Conv2D and type(layer).convolution_op is not base.convolution_op
+        base is tf.keras.layers.Conv2D
+        and (type(layer).convolution_op is not base.convolution_op or "convolution_op" in vars(layer))
     ):
         raise ValueError(f"Layer '{info.layer_name}' overrides its affine call, unsupported by K-FAC.")
 
@@ -151,7 +152,7 @@ def capture_batch(
 ) -> Dict[int, List[Tuple[tf.Tensor, tf.Tensor]]]:
     """Return detached ``(activation, delta)`` pairs from one eager forward/backward."""
     recorded = []
-    original_calls = []
+    patched_layers = []
     watched = []
     owners = []
     try:
@@ -161,7 +162,6 @@ def capture_batch(
                 parameters = [layer.kernel, layer.bias] if info.has_bias else [layer.kernel]
                 watched.extend(model.backend.normalize_weights_to_watch(parameters))
                 owners.extend([info.layer_name] * len(parameters))
-                original_calls.append(layer)
 
                 def record(*args, idx=info.layer_idx, affine=layer, **kwargs):
                     if not tf.executing_eagerly():
@@ -178,6 +178,7 @@ def capture_batch(
                     return affine.activation(preact)
 
                 layer.call = record
+                patched_layers.append(layer)
 
             tape.watch(watched)
             predictions = model.model(inputs, training=False)
@@ -201,7 +202,7 @@ def capture_batch(
             captures[idx].append((activation, model.backend.to_cpu(delta) if offload_activations_to_cpu else delta))
         return captures
     finally:
-        for layer in original_calls:
+        for layer in patched_layers:
             del layer.call
 
 
