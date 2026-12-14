@@ -51,7 +51,42 @@ class InverseHessianVectorProductFactory:
 
 
 class KfacIHVPFactory(InverseHessianVectorProductFactory):
-    """Store configuration for fitting a K-FAC inverse on a model and dataset."""
+    """
+    Factory that stores K-FAC configuration and fits or loads a ``KfacIHVP`` on ``build``.
+
+    Constructing the factory only records the options; curvature fitting or v4 checkpoint
+    loading happens when ``build(model_influence, dataset)`` is called.
+
+    Parameters
+    ----------
+    damping
+        Finite, non-negative scalar added to the Kronecker eigenvalue spectrum before
+        inversion. Defaults to ``1e-4``.
+    target_layers
+        Optional sequence of distinct layer indices within ``layer_collection`` to include.
+        If ``None``, all watched supported affine layers in the collection are selected.
+    fisher_type
+        Curvature estimator: ``"empirical"`` (default, weighted loss on observed targets) or
+        ``"true"`` (sampled negative log-likelihood from a supported built-in loss).
+    module_partition_size
+        Optional positive integer bounding how many selected layers are captured per pass over
+        ``dataset``. Multi-partition fits require a re-iterable dataset. If ``None``, all
+        selected layers are captured in one pass.
+    offload_activations_to_cpu
+        If ``True``, moves captured activations and preactivation derivatives to CPU during
+        accumulation to trade transfer cost for lower accelerator memory. Defaults to ``False``.
+    layer_collection
+        Layer traversal strategy: ``"top_level"`` (default) or ``"recursive"``.
+    factors_path
+        Optional directory path for saving or reloading v4 factor checkpoints. If ``None``,
+        disk persistence is disabled.
+    overwrite_factors
+        If ``True``, recomputes and atomically replaces an existing recognized checkpoint at
+        ``factors_path``. Unrelated directories are never overwritten. Defaults to ``False``.
+    singular_block_policy
+        How to handle zero or subnormal damped eigenvalues (e.g. when ``damping=0``):
+        ``"zero"`` (default, project unresolved directions to zero) or ``"raise"``.
+    """
 
     def __init__(
         self,
@@ -78,11 +113,67 @@ class KfacIHVPFactory(InverseHessianVectorProductFactory):
         }
 
     def build(self, model_influence: InfluenceModel, dataset: DatasetLike) -> KfacIHVP:
+        """
+        Instantiate ``KfacIHVP`` with the stored options, fitting factors or loading a checkpoint.
+
+        Parameters
+        ----------
+        model_influence
+            A model implementing the ``InfluenceModel`` interface.
+        dataset
+            A batched training dataset used to fit Kronecker factors (may be ``None`` when
+            reloading a compatible v4 checkpoint from ``factors_path``).
+
+        Returns
+        -------
+        kfac_ihvp
+            A fitted or checkpoint-loaded ``KfacIHVP`` instance.
+        """
         return KfacIHVP(model_influence, dataset, **self._options)
 
 
 class EkfacIHVPFactory(InverseHessianVectorProductFactory):
-    """Store configuration for fitting an EK-FAC inverse on a model and dataset."""
+    """
+    Factory that stores EK-FAC configuration and fits or loads an ``EkfacIHVP`` on ``build``.
+
+    Constructing the factory only records the options; eigenbasis fitting, spectrum correction,
+    or v4 checkpoint loading happens when ``build(model_influence, dataset)`` is called.
+
+    Parameters
+    ----------
+    damping
+        Optional finite, non-negative damping value. If ``None``, defaults to ``1e-4`` when
+        ``damping_mode="scalar"`` or ``0.1`` when ``damping_mode="relative"``.
+    target_layers
+        Optional sequence of distinct layer indices within ``layer_collection`` to include.
+        If ``None``, all watched supported affine layers in the collection are selected.
+    n_ekfac_samples
+        Optional positive integer capping only the EK-FAC spectrum-correction pass to a prefix
+        of examples. If ``None``, the full dataset is used for the correction pass.
+    fisher_type
+        Curvature estimator: ``"empirical"`` (default, weighted loss on observed targets) or
+        ``"true"`` (sampled negative log-likelihood from a supported built-in loss).
+    module_partition_size
+        Optional positive integer bounding how many selected layers are captured per pass over
+        ``dataset``. If ``None``, all selected layers are captured together.
+    offload_activations_to_cpu
+        If ``True``, moves captured activations and preactivation derivatives to CPU during
+        accumulation. Defaults to ``False``.
+    layer_collection
+        Layer traversal strategy: ``"top_level"`` (default) or ``"recursive"``.
+    factors_path
+        Optional directory path for saving or reloading v4 factor checkpoints. If ``None``,
+        disk persistence is disabled.
+    overwrite_factors
+        If ``True``, recomputes and atomically replaces an existing recognized checkpoint at
+        ``factors_path``. Unrelated directories are never overwritten. Defaults to ``False``.
+    damping_mode
+        Damping schedule: ``"scalar"`` (default, adds ``damping`` directly) or ``"relative"``
+        (adds ``damping`` times each block's mean corrected eigenvalue).
+    singular_block_policy
+        How to handle zero or subnormal damped eigenvalues: ``"zero"`` (default, project
+        unresolved directions to zero) or ``"raise"``.
+    """
 
     def __init__(
         self,
@@ -113,6 +204,23 @@ class EkfacIHVPFactory(InverseHessianVectorProductFactory):
         }
 
     def build(self, model_influence: InfluenceModel, dataset: DatasetLike) -> EkfacIHVP:
+        """
+        Instantiate ``EkfacIHVP`` with the stored options, fitting factors or loading a checkpoint.
+
+        Parameters
+        ----------
+        model_influence
+            A model implementing the ``InfluenceModel`` interface.
+        dataset
+            A re-iterable batched training dataset used to fit Kronecker factors and the
+            corrected spectrum (may be ``None`` when reloading a compatible v4 checkpoint from
+            ``factors_path``).
+
+        Returns
+        -------
+        ekfac_ihvp
+            A fitted or checkpoint-loaded ``EkfacIHVP`` instance.
+        """
         return EkfacIHVP(model_influence, dataset, **self._options)
 
 

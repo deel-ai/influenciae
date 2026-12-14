@@ -421,3 +421,94 @@ inferred):
 - **Second-order influence:** [Second Order Influence Calculator](second_order_influence_calculator.md)
   requires Hessian-vector products (`compute_hvp`), which K-FAC and EK-FAC do not provide, and
   rejects them before fitting.
+
+## API reference
+
+All K-FAC and EK-FAC classes are exported from `deel.influenciae.common` (sources:
+[inverse_hessian_vector_product.py](https://github.com/deel-ai/influenciae/blob/main/deel/influenciae/common/inverse_hessian_vector_product.py),
+[ihvp_factory.py](https://github.com/deel-ai/influenciae/blob/main/deel/influenciae/common/ihvp_factory.py)).
+
+### `KfacIHVP`
+
+```python
+KfacIHVP(
+    model,
+    train_dataset=None,
+    damping=1e-4,
+    target_layers=None,
+    fisher_type="empirical",
+    module_partition_size=None,
+    offload_activations_to_cpu=False,
+    layer_collection="top_level",
+    factors_path=None,
+    overwrite_factors=False,
+    singular_block_policy="zero",
+)
+```
+
+Fits (or loads from a v4 checkpoint) a block-diagonal K-FAC Fisher inverse over watched affine
+layers.
+
+| Parameter | Default | Description |
+| :--- | :--- | :--- |
+| `model` | *(required)* | `BaseInfluenceModel` / `InfluenceModel` (`float32` or `float64` weights). |
+| `train_dataset` | `None` | Batched training dataset for fitting; may be `None` when reloading a compatible checkpoint from `factors_path`. |
+| `damping` | `1e-4` | Finite, non-negative scalar added to each block's Kronecker spectrum before inversion (applied after loading). |
+| `target_layers` | `None` | Optional list of distinct layer indices within `layer_collection`; `None` selects all watched supported affine layers. |
+| `fisher_type` | `"empirical"` | `"empirical"` (observed targets) or `"true"` (sampled NLL from an exact supported built-in loss). |
+| `module_partition_size` | `None` | Positive integer bounding layers captured per pass (multi-partition fits require re-iterable data), or `None` for one pass. |
+| `offload_activations_to_cpu` | `False` | Offload captured activations and deltas to CPU during accumulation. |
+| `layer_collection` | `"top_level"` | Layer traversal strategy: `"top_level"` or `"recursive"`. |
+| `factors_path` | `None` | Directory path for saving/reloading v4 checkpoints (`None` disables persistence). |
+| `overwrite_factors` | `False` | Recompute and atomically replace a recognized checkpoint at `factors_path` (unrelated directories are always rejected). |
+| `singular_block_policy` | `"zero"` | Unresolved zero/subnormal eigenvalue handling: `"zero"` (project to zero) or `"raise"` (`ValueError`). |
+
+### `EkfacIHVP`
+
+```python
+EkfacIHVP(
+    model,
+    train_dataset=None,
+    damping=None,
+    target_layers=None,
+    n_ekfac_samples=None,
+    fisher_type="empirical",
+    module_partition_size=None,
+    offload_activations_to_cpu=False,
+    layer_collection="top_level",
+    factors_path=None,
+    overwrite_factors=False,
+    damping_mode="scalar",
+    singular_block_policy="zero",
+)
+```
+
+Fits the K-FAC eigenbasis and replays a re-iterable dataset to estimate the per-example corrected
+spectrum $\Lambda_{\text{corr}}$, releasing raw `A` and `G` matrices once the inverse operator is
+built. Shares all `KfacIHVP` parameters above plus:
+
+| Additional / changed parameter | Default | Description |
+| :--- | :--- | :--- |
+| `train_dataset` | `None` | Must be **re-iterable** when fitting (two passes per partition); may be `None` when reloading a compatible v4 checkpoint. |
+| `damping` | `None` | Resolves to `1e-4` when `damping_mode="scalar"`, or `0.1` (times each block's mean corrected eigenvalue) when `damping_mode="relative"`. |
+| `n_ekfac_samples` | `None` | Optional positive integer capping **only** the EK-FAC correction pass to a prefix of examples (`None` uses the full dataset). |
+| `damping_mode` | `"scalar"` | `"scalar"` (adds `damping` directly) or `"relative"` (adds `damping * mean(Lambda_corrected)` per block; applied after loading). |
+
+### Supported IHVP methods on `KfacIHVP` and `EkfacIHVP`
+
+| Member | Signature / Value | Contract |
+| :--- | :--- | :--- |
+| `compute_ihvp` | `compute_ihvp(group, use_gradient=True) -> DatasetLike` | Maps the block-diagonal inverse over batched inputs (or flat gradients when `use_gradient=False`), yielding `(nb_params, batch_size)` tensors per batch. |
+| `supports_query_preconditioning` | `True` (property) | Indicates that the fixed, self-adjoint inverse supports `preconditioning_mode="query"`. |
+| `precondition_gradient` | `precondition_gradient(gradient) -> Tensor` | Applies the block inverse to flat gradient rows of shape `(batch, nb_params)`; unmapped spans return zeros. |
+| `precondition_query_gradient` | `precondition_query_gradient(gradient) -> Tensor` | Identical to `precondition_gradient` because the Kronecker inverse is self-adjoint ($P^\top = P$). |
+| `compute_hvp` | *Unsupported* | Raises `NotImplementedError`; K-FAC and EK-FAC do not compute ordinary Hessian-vector products (and are rejected by `SecondOrderInfluenceCalculator`). |
+
+### Factories and selectors
+
+| Symbol | Role |
+| :--- | :--- |
+| `KfacIHVPFactory(...)` | Stores the same keyword options as `KfacIHVP` (without `model` or `train_dataset`) and constructs a fitted or loaded `KfacIHVP` when `build(model_influence, dataset)` is called. |
+| `EkfacIHVPFactory(...)` | Stores the same keyword options as `EkfacIHVP` (without `model` or `train_dataset`) and constructs a fitted or loaded `EkfacIHVP` when `build(model_influence, dataset)` is called. |
+| `IHVPCalculator.Kfac` / `"kfac"` | Default-configured K-FAC selector accepted by `FirstOrderInfluenceCalculator` and `IHVPCalculator.from_string("kfac")`. |
+| `IHVPCalculator.Ekfac` / `"ekfac"` | Default-configured EK-FAC selector accepted by `FirstOrderInfluenceCalculator` and `IHVPCalculator.from_string("ekfac")`. |

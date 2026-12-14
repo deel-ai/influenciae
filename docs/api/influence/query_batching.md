@@ -330,3 +330,5 @@ np.testing.assert_allclose(rel_scores[:, 1], [0.0, 0.0], atol=1e-6)
 For the scoring methods (`stream_influence_values_query_batched`,
 `estimate_influence_values_query_batched`, `estimate_influence_values_in_batches`, `top_k`, and
 `bottom_k`), see [First Order Influence Calculator](first_order_influence_calculator.md#FirstOrderInfluenceCalculator).
+
+{{deel.influenciae.common.query_batching.QueryBatchingConfig}}

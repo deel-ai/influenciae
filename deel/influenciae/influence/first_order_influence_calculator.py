@@ -70,8 +70,12 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         A batched dataset containing the training dataset over which we will estimate the
         inverse-hessian-vector product.
     ihvp_calculator
-        Either a string containing the IHVP method ('exact' or 'cgd'), an IHVPCalculator
-        object or an InverseHessianVectorProduct object.
+        IHVP selector or fitted instance: a string (``'exact'``, ``'cgd'``, ``'lissa'``,
+        ``'kfac'``, or ``'ekfac'``), an ``IHVPCalculator`` enum member, an
+        ``InverseHessianVectorProductFactory`` (such as ``KfacIHVPFactory`` or
+        ``EkfacIHVPFactory``), or a fitted ``InverseHessianVectorProduct`` instance.
+        ``'kfac'`` and ``'ekfac'`` are supported for first-order influence (including query-side
+        scoring), while ``SecondOrderInfluenceCalculator`` rejects them.
     n_samples_for_hessian
         An integer indicating the amount of samples to take from the provided train dataset.
     shuffle_buffer_size
@@ -380,7 +384,38 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         self, dataset_to_evaluate: DatasetLike, train_set: DatasetLike,
         config: Optional[QueryBatchingConfig] = None, device: Optional[str] = None,
     ) -> Iterator[Tuple[Any, Iterator[Tuple[Any, Tensor]]]]:
-        """Yield ``(query_batches, score_stream)`` groups; consume each stream in order."""
+        """
+        Stream query-side influence scores grouped across query batches without caching training vectors.
+
+        Preconditions up to ``config.query_gradient_accumulation_steps`` query batches at a time
+        via ``ihvp_calculator.precondition_query_gradient`` and scans ``train_set`` once per
+        group. Consume each ``score_stream`` completely before advancing to the next group.
+        Requires an IHVP supporting query-side preconditioning (``ExactIHVP`` with a computed or
+        symmetric/nearly symmetric Hessian, ``KfacIHVP``, or ``EkfacIHVP``) and a re-iterable
+        ``train_set`` when more than one query group is produced.
+
+        Parameters
+        ----------
+        dataset_to_evaluate
+            Batched dataset of query samples to explain.
+        train_set
+            Batched training dataset to score against. Must be re-iterable if multiple query
+            groups are emitted; otherwise raises ``TypeError``.
+        config
+            Optional ``QueryBatchingConfig`` controlling query batch grouping and training chunk
+            partitioning. Defaults to ``QueryBatchingConfig(1, 1)``.
+        device
+            Optional target device string (e.g. ``"/CPU:0"`` or ``"cuda:0"``).
+
+        Returns
+        -------
+        groups
+            Iterator of ``(query_batches, score_stream)`` tuples. ``query_batches`` is a tuple
+            of the grouped query batch tuples; ``score_stream`` is a single-pass iterator of
+            ``(training_chunk, scores)`` pairs where ``scores`` has shape
+            ``(queries_in_group, examples_in_chunk)``, rows follow query-batch order, and
+            columns correspond to the paired ``training_chunk``.
+        """
         config = self._query_config(config)
         return (
             (queries, iter(scores))
@@ -391,7 +426,33 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         self, dataset_to_evaluate: DatasetLike, train_set: DatasetLike,
         config: Optional[QueryBatchingConfig] = None, device: Optional[str] = None,
     ) -> DatasetLike:
-        """Return the nested ``(query_batch, scores_dataset)`` view for single-batch groups."""
+        """
+        Return a lazy nested ``(query_batch, scores_dataset)`` view using query-side preconditioning.
+
+        Supports single-batch query groups only (``config.query_gradient_accumulation_steps == 1``;
+        larger values raise ``ValueError``). Iterating the returned outer or inner views again
+        recomputes scores.
+
+        Parameters
+        ----------
+        dataset_to_evaluate
+            Batched dataset of query samples to explain.
+        train_set
+            Batched training dataset to score against (must be re-iterable when
+            ``dataset_to_evaluate`` yields more than one batch).
+        config
+            Optional ``QueryBatchingConfig`` with ``query_gradient_accumulation_steps == 1``.
+            Defaults to ``QueryBatchingConfig(1, 1)``.
+        device
+            Optional target device string.
+
+        Returns
+        -------
+        influence_value_dataset
+            Lazy iterable of ``(query_batch, scores_dataset)`` tuples, where iterating
+            ``scores_dataset`` yields ``(training_chunk, scores)`` pairs with ``scores`` of
+            shape ``(query_batch_size, examples_in_chunk)``.
+        """
         config = self._query_config(config)
         if config.query_gradient_accumulation_steps != 1:
             raise ValueError(
@@ -426,7 +487,51 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         preconditioning_mode: Union[str, PreconditioningMode] = PreconditioningMode.TRAIN,
         query_batching_config: Optional[QueryBatchingConfig] = None,
     ) -> DatasetLike:
-        """Estimate scores in nested batches, optionally preconditioning the queries."""
+        """
+        Estimate pairwise influence values in nested batches using train-side or query-side preconditioning.
+
+        In default ``"train"`` mode, preconditions training examples and supports caching or
+        saving training influence vectors. In ``"query"`` mode, preconditions single query
+        batches (``query_gradient_accumulation_steps == 1``) and rejects train-vector caching
+        or load/save paths with ``ValueError``; ``save_influence_value_path`` remains supported
+        to persist per-query-batch score datasets for reuse without recomputation.
+
+        Parameters
+        ----------
+        dataset_to_evaluate
+            Batched dataset containing the query samples to evaluate.
+        train_set
+            Batched training dataset to score against.
+        influence_vector_in_cache
+            Train-side only. ``CACHE`` enum indicating whether to cache training influence
+            vectors in memory (``CACHE.MEMORY``, default in train mode when ``None``), on disk
+            (``CACHE.DISK``), or not at all (``CACHE.NO_CACHE``). Must be ``None`` in query
+            mode.
+        load_influence_vector_path
+            Train-side only. Optional directory path to load previously saved training
+            influence vectors (used with ``CACHE.DISK``). Must be ``None`` in query mode.
+        save_influence_vector_path
+            Train-side only. Optional directory path to save computed training influence
+            vectors. Must be ``None`` in query mode.
+        save_influence_value_path
+            Optional directory path to persist computed score batches (``batch_000000``, ...).
+            Supported in both modes; in query mode returns a reloaded view backed by the saved
+            batches.
+        device
+            Optional target device string where the computation is executed.
+        preconditioning_mode
+            Keyword-only. ``"train"`` / ``PreconditioningMode.TRAIN`` (default) or ``"query"``
+            / ``PreconditioningMode.QUERY``.
+        query_batching_config
+            Keyword-only. Optional ``QueryBatchingConfig`` for query mode (must have
+            ``query_gradient_accumulation_steps == 1``). Must be ``None`` in train mode.
+
+        Returns
+        -------
+        influence_value_dataset
+            Nested dataset yielding ``(query_batch, scores_dataset)`` tuples, where
+            ``scores_dataset`` yields ``(training_batch_or_chunk, scores)`` pairs.
+        """
         if not self._query_mode(
             preconditioning_mode, query_batching_config, influence_vector_in_cache,
             load_influence_vector_path, save_influence_vector_path,
@@ -526,7 +631,64 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         preconditioning_mode: Union[str, PreconditioningMode] = PreconditioningMode.TRAIN,
         query_batching_config: Optional[QueryBatchingConfig] = None,
     ) -> DatasetLike:
-        """Return the most or least influential examples; query mode returns at most ``k`` real samples."""
+        """
+        Find the ``k`` highest- or lowest-scoring training examples for each query.
+
+        In default ``"train"`` mode, preconditions training examples and queries a nearest-
+        neighbor index. In ``"query"`` mode, groups queries according to
+        ``query_batching_config`` during streaming, yields one tuple per original query batch,
+        returns ``min(k, n_train)`` real training samples without padding, preserves nested
+        input structures from the first training batch field, and rejects train-vector cache/
+        path options or custom ``nearest_neighbors`` with ``ValueError``.
+
+        Parameters
+        ----------
+        dataset_to_evaluate
+            Batched dataset containing the query samples to explain.
+        train_set
+            Batched training dataset to search. Must be non-empty in query mode (empty
+            training data raises ``ValueError``).
+        k
+            Positive integer number of training samples to retain per query. Defaults to ``5``.
+            Non-positive integers and booleans raise ``ValueError`` in query mode.
+        nearest_neighbors
+            Train-side only. Optional custom ``BaseNearestNeighbors`` index (defaults to linear
+            search in train mode). Must be ``None`` in query mode.
+        influence_vector_in_cache
+            Train-side only. ``CACHE`` enum controlling training influence vector caching
+            (defaults to ``CACHE.MEMORY`` in train mode when ``None``). Must be ``None`` in
+            query mode.
+        load_influence_vector_ds_path
+            Train-side only. Optional path to load saved training influence vectors. Must be
+            ``None`` in query mode.
+        save_influence_vector_ds_path
+            Train-side only. Optional path to save computed training influence vectors. Must
+            be ``None`` in query mode.
+        save_top_k_ds_path
+            Optional directory path to save the ranked results. Supported in both modes; in
+            query mode saves and returns a reloaded dataset.
+        order
+            ``ORDER.DESCENDING`` (default, highest influence) or ``ORDER.ASCENDING`` (lowest
+            influence).
+        d_type
+            Optional target dtype. In query mode, when ``None`` each ranked input leaf retains
+            its original dtype; when set, casts both returned scores and ranked input leaves.
+        device
+            Optional target device string where the computation is executed.
+        preconditioning_mode
+            Keyword-only. ``"train"`` / ``PreconditioningMode.TRAIN`` (default) or ``"query"``
+            / ``PreconditioningMode.QUERY``.
+        query_batching_config
+            Keyword-only. Optional ``QueryBatchingConfig`` for query mode. Must be ``None`` in
+            train mode.
+
+        Returns
+        -------
+        top_k_dataset
+            Dataset yielding ``(query_batch, scores, ranked_inputs)`` per original query batch.
+            In query mode, ``scores`` has shape ``(batch_size, min(k, n_train))`` and each
+            leaf of ``ranked_inputs`` starts with ``(batch_size, min(k, n_train), ...)``.
+        """
         if not self._query_mode(
             preconditioning_mode, query_batching_config, influence_vector_in_cache,
             load_influence_vector_ds_path, save_influence_vector_ds_path, nearest_neighbors,
@@ -549,7 +711,32 @@ class FirstOrderInfluenceCalculator(BaseInfluenceCalculator, BaseGroupInfluenceC
         return ranks
 
     def bottom_k(self, dataset_to_evaluate: DatasetLike, train_set: DatasetLike, k: int = 5, **kwargs) -> DatasetLike:
-        """Return the least influential training examples for each query."""
+        """
+        Return the ``k`` least influential (most negatively influential) training examples per query.
+
+        Forwards directly to ``top_k(..., order=ORDER.ASCENDING, **kwargs)`` so results are
+        ordered ascending by influence score and all ``top_k`` keyword options (including
+        ``preconditioning_mode``, ``query_batching_config``, ``save_top_k_ds_path``,
+        ``d_type``, and ``device``) are supported.
+
+        Parameters
+        ----------
+        dataset_to_evaluate
+            Batched dataset containing the query samples to explain.
+        train_set
+            Batched training dataset to search.
+        k
+            Positive integer number of lowest-scoring training samples to retain per query.
+            Defaults to ``5``.
+        kwargs
+            Additional keyword arguments forwarded to ``top_k`` (do not pass ``order``).
+
+        Returns
+        -------
+        bottom_k_dataset
+            Dataset yielding ``(query_batch, scores, ranked_inputs)`` ordered ascending by
+            influence score.
+        """
         return self.top_k(dataset_to_evaluate, train_set, k, order=ORDER.ASCENDING, **kwargs)
 
     def compute_influence_vector_group(
