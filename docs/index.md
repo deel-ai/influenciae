@@ -56,8 +56,10 @@ Influenciae supports Python 3.11, 3.12, and 3.13. TensorFlow and PyTorch backend
 | 3.12           | 2.16 - 2.20      | 2.2 - 2.10    |
 | 3.13           | 2.20             | 2.5 - 2.10    |
 
-```python
-pip install influenciae
+```bash
+pip install "influenciae[tensorflow]"
+# or pip install "influenciae[pytorch]"
+# or pip install "influenciae[all]"
 ```
 
 Once Influenciae is installed, there are two major applications for the different modules (that all follow the same API).
@@ -76,7 +78,7 @@ from deel.influenciae.utils import ORDER
 
 # load the model, the training loss (without reduction) and the training data (with the labels and in a batched TF dataset)
 
-influence_model = InfluenceModel(model, target_layer, loss_function)
+influence_model = InfluenceModel(model, start_layer=target_layer, loss_function=loss_function)
 ihvp_calculator = ExactIHVP(influence_model, train_dataset)
 influence_calculator = FirstOrderInfluenceCalculator(influence_model, train_dataset, ihvp_calculator)
 data_and_influence_dataset = influence_calculator.compute_influence_values(train_dataset)
@@ -84,7 +86,7 @@ data_and_influence_dataset = influence_calculator.compute_influence_values(train
 # dataset is too large
 ```
 
-This is also explained more in depth in the [Getting Started tutotial](https://colab.research.google.com/drive/1vQ6seX6KOr48zx4nLELoy9j1X4jzQv1p?usp=sharing) <sub> [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1vQ6seX6KOr48zx4nLELoy9j1X4jzQv1p?usp=sharing) </sub>
+This is also explained more in depth in the [Getting Started tutorial](https://colab.research.google.com/drive/1vQ6seX6KOr48zx4nLELoy9j1X4jzQv1p?usp=sharing) <sub> [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1vQ6seX6KOr48zx4nLELoy9j1X4jzQv1p?usp=sharing) </sub>
 
 ### Explaining neural networks through their training data
 
@@ -96,17 +98,46 @@ from deel.influenciae.influence import FirstOrderInfluenceCalculator
 from deel.influenciae.utils import ORDER
 
 # load the model, the training loss (without reduction), the training data and
-# the data to explain (with the labels and in batched a TF dataset)
+# the data to explain (with the labels and in a batched dataset)
 
-influence_model = InfluenceModel(model, target_layer, loss_function)
+influence_model = InfluenceModel(model, start_layer=target_layer, loss_function=loss_function)
 ihvp_calculator = ExactIHVP(influence_model, train_dataset)
 influence_calculator = FirstOrderInfluenceCalculator(influence_model, train_dataset, ihvp_calculator)
 data_and_influence_dataset = influence_calculator.estimate_influence_values_in_batches(samples_to_explain, train_dataset)
-# or influence_calculator.top_k(samples_to_explain, train_dataset, k_samples, ORDER.DESCENDING) when the
+# or influence_calculator.top_k(samples_to_explain, train_dataset, k=k_samples, order=ORDER.DESCENDING) when the
 # dataset is too large
 ```
 
 This is also explained more in depth in the [Getting Started tutorial](https://colab.research.google.com/drive/1vQ6seX6KOr48zx4nLELoy9j1X4jzQv1p?usp=sharing) <sub> [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1vQ6seX6KOr48zx4nLELoy9j1X4jzQv1p?usp=sharing) </sub>
+
+### Scaling influence computations
+
+For larger models and datasets, pair a block-diagonal Kronecker curvature approximation (`KfacIHVPFactory` or `EkfacIHVPFactory`) with query-side preconditioning (`preconditioning_mode="query"`), which avoids caching per-training-example influence vectors while preserving the mathematical score for the fitted inverse:
+
+```python
+from deel.influenciae.common import EkfacIHVPFactory, InfluenceModel, QueryBatchingConfig
+from deel.influenciae.influence import FirstOrderInfluenceCalculator
+from deel.influenciae.utils import ORDER
+
+# reuse model, target_layer, loss_function, train_dataset, samples_to_explain, and k_samples
+influence_model = InfluenceModel(model, start_layer=target_layer, loss_function=loss_function)
+ihvp_factory = EkfacIHVPFactory(damping=1e-4, factors_path="ekfac_factors")
+influence_calculator = FirstOrderInfluenceCalculator(influence_model, train_dataset, ihvp_factory)
+
+top_k_dataset = influence_calculator.top_k(
+    samples_to_explain,
+    train_dataset,
+    k=k_samples,
+    order=ORDER.DESCENDING,
+    preconditioning_mode="query",
+    query_batching_config=QueryBatchingConfig(query_gradient_accumulation_steps=4),
+)
+query_batch, scores, ranked_inputs = next(iter(top_k_dataset))
+# scores has shape (query_batch_size, min(k_samples, n_train))
+# ranked_inputs has shape (query_batch_size, min(k_samples, n_train), ...)
+```
+
+See the [K-FAC and EK-FAC guide](api/influence/kfac.md) for curvature fitting, Fisher options, and reusable checkpoints, and the [Query Batching guide](api/influence/query_batching.md) for streaming and query-side scoring.
 
 ### Determining the influence of groups of samples
 
@@ -119,9 +150,9 @@ from deel.influenciae.common import InfluenceModel, ExactIHVP
 from deel.influenciae.influence import SecondOrderInfluenceCalculator
 
 # load the model, the training loss (without reduction), the training data and
-# the data to explain (with the labels and in a batched TF dataset)
+# the data to explain (with the labels and in a batched dataset)
 
-influence_model = InfluenceModel(model, target_layer, loss_function)
+influence_model = InfluenceModel(model, start_layer=target_layer, loss_function=loss_function)
 ihvp_calculator = ExactIHVP(influence_model, train_dataset)
 influence_calculator = SecondOrderInfluenceCalculator(influence_model, train_dataset, ihvp_calculator)  # or FirstOrderInfluenceCalculator
 data_and_influence_dataset = influence_calculator.estimate_influence_values_group(groups_train, groups_to_explain)
@@ -134,9 +165,9 @@ from deel.influenciae.common import InfluenceModel, ExactIHVP
 from deel.influenciae.influence import SecondOrderInfluenceCalculator
 
 # load the model, the training loss (without reduction), the training data and
-# the data to explain (with the labels and in a batched TF dataset)
+# the data to explain (with the labels and in a batched dataset)
 
-influence_model = InfluenceModel(model, target_layer, loss_function)
+influence_model = InfluenceModel(model, start_layer=target_layer, loss_function=loss_function)
 ihvp_calculator = ExactIHVP(influence_model, train_dataset)
 influence_calculator = SecondOrderInfluenceCalculator(influence_model, train_dataset, ihvp_calculator)  # or FirstOrderInfluenceCalculator
 data_and_influence_dataset = influence_calculator.estimate_influence_values_group(groups_train)
@@ -144,19 +175,23 @@ data_and_influence_dataset = influence_calculator.estimate_influence_values_grou
 
 ## 📦 What's Included
 
-All the influence calculation methods work on Tensorflow models trained for any sort of task and on any type of data. Visualization functionality is implemented for image datasets only (for the moment).
+All the influence calculation methods work on TensorFlow and PyTorch models trained for any sort of task and on any type of data. Visualization functionality is implemented for image datasets only (for the moment).
 
-| **Influence Method**                                    | Source                                                                                             |                                                                              Tutorial                                                                               |
-|:--------------------------------------------------------|:---------------------------------------------------------------------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------:|
-| Influence Functions                                     | [Paper](https://arxiv.org/abs/1703.04730)                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1WlYcQNu5obhVjhonN2QYi8ybKyZJl4iY?usp=sharing) |
-| RelatIF                                                 | [Paper](https://arxiv.org/pdf/2003.11630.pdf)                                                      | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1WlYcQNu5obhVjhonN2QYi8ybKyZJl4iY?usp=sharing) |
-| Influence Functions  (first order, groups)              | [Paper](https://arxiv.org/abs/1905.13289)                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1WlYcQNu5obhVjhonN2QYi8ybKyZJl4iY?usp=sharing) |
-| Influence Functions  (second order, groups)             | [Paper](https://arxiv.org/abs/1911.00418)                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1qNvKiU3-aZWhRA0rxS6X3ebeNkoznJJe?usp=sharing) |
-| Arnoldi iteration (Scaling Up Influence Functions)      | [Paper](https://arxiv.org/abs/2112.03052)  | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1rQU33sbD0YW1cZMRlJmS15EW5O16yoDE?usp=sharing) |
-| Representer Point Selection  (L2)                       | [Paper](https://arxiv.org/abs/1811.09720)                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/17W5s30LbxABbDd8hbdwYE56abyWjSC4u?usp=sharing) |
-| Representer Point Selection  (Local Jacobian Expansion) | [Paper](https://proceedings.neurips.cc/paper/2021/file/c460dc0f18fc309ac07306a4a55d2fd6-Paper.pdf) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/14e7wwFRQJhY-huVYmJ7ri355kfLJgAPA?usp=sharing) |
-| Trac-In                                                 | [Paper](https://arxiv.org/abs/2002.08484)                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1E94cGF46SUQXcCTNwQ4VGSjXEKm7g21c?usp=sharing) |
-| Boundary-based influence                                | --                                                                                                 |                                                                                  - [**Using Boundary-based Influence**](https://colab.research.google.com/drive/1785eHgT91FfqG1f25s7ovqd6JhP5uklh?usp=sharing) <sub> [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1785eHgT91FfqG1f25s7ovqd6JhP5uklh?usp=sharing) </sub>                                                                                   |
+| **Influence Method**                                    | Source                                                                                                                                                             |                                                                              Tutorial / Guide                                                                       |
+|:--------------------------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------:|
+| Influence Functions                                     | [Paper](https://arxiv.org/abs/1703.04730)                                                                                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1WlYcQNu5obhVjhonN2QYi8ybKyZJl4iY?usp=sharing) |
+| K-FAC curvature approximation (first order)             | [K-FAC](https://arxiv.org/abs/1503.05671), [Influence](https://arxiv.org/abs/2308.03296)                                                                           | [K-FAC & EK-FAC Guide](api/influence/kfac.md)                                                                                                                       |
+| EK-FAC curvature approximation (first order)            | [EK-FAC](https://arxiv.org/abs/1806.03884), [Influence](https://arxiv.org/abs/2308.03296)                                                                          | [K-FAC & EK-FAC Guide](api/influence/kfac.md)                                                                                                                       |
+| RelatIF                                                 | [Paper](https://arxiv.org/pdf/2003.11630.pdf)                                                                                                                      | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1WlYcQNu5obhVjhonN2QYi8ybKyZJl4iY?usp=sharing) |
+| Influence Functions  (first order, groups)              | [Paper](https://arxiv.org/abs/1905.13289)                                                                                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1WlYcQNu5obhVjhonN2QYi8ybKyZJl4iY?usp=sharing) |
+| Influence Functions  (second order, groups)             | [Paper](https://arxiv.org/abs/1911.00418)                                                                                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1qNvKiU3-aZWhRA0rxS6X3ebeNkoznJJe?usp=sharing) |
+| Arnoldi iteration (Scaling Up Influence Functions)      | [Paper](https://arxiv.org/abs/2112.03052)                                                                                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1rQU33sbD0YW1cZMRlJmS15EW5O16yoDE?usp=sharing) |
+| Trac-In                                                 | [Paper](https://arxiv.org/abs/2002.08484)                                                                                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1E94cGF46SUQXcCTNwQ4VGSjXEKm7g21c?usp=sharing) |
+| Representer Point Selection  (L2)                       | [Paper](https://arxiv.org/abs/1811.09720)                                                                                                                          | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/17W5s30LbxABbDd8hbdwYE56abyWjSC4u?usp=sharing) |
+| Representer Point Selection  (Local Jacobian Expansion) | [Paper](https://proceedings.neurips.cc/paper/2021/file/c460dc0f18fc309ac07306a4a55d2fd6-Paper.pdf)                                                                 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/14e7wwFRQJhY-huVYmJ7ri355kfLJgAPA?usp=sharing) |
+| Boundary-based influence                                | --                                                                                                                                                                 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1785eHgT91FfqG1f25s7ovqd6JhP5uklh?usp=sharing) |
+
+For first-order influence with a fixed inverse (`ExactIHVP`, `KfacIHVP`, or `EkfacIHVP`), **query batching** (`preconditioning_mode="query"`) is an opt-in scoring option that preconditions query gradients and streams over training chunks without storing training influence vectors; see the [Query Batching Guide](api/influence/query_batching.md).
 
 ## 👀 See Also
 
@@ -205,5 +240,3 @@ If you use Influenciae as part of your workflow in a scientific publication, ple
 ## 📝 License
 
 The package is released under <a href="https://choosealicense.com/licenses/mit"> MIT license</a>.
-For first-order influence on larger models, see the
-[K-FAC and EK-FAC curvature guide](api/influence/kfac.md).
