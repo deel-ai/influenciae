@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Influenciae"
-version = "1.0.0"
+version = "1.1.0"
 description = "A Framework-Agnostic Toolbox for Influence Functions"
 readme = "README.md"
 license = "MIT"
@@ -243,9 +243,14 @@ commands = [
 ]
 
 [tool.bumpversion]
-current_version = "1.0.0"
+current_version = "1.1.0"
 commit = true
 tag = false
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'
 
 [[tool.bumpversion.files]]
 filename = "deel/influenciae/__init__.py"
