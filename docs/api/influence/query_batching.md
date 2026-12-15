@@ -210,61 +210,117 @@ def to_numpy(tensor) -> np.ndarray:
     return tensor.detach().cpu().numpy()
 ```
 
-### Streaming, nested views, rankings, and train-side parity
+### 1. Fit a fixed inverse once
+
+With $w = 1$ and unreduced MSE, the training gradients are $[8, 0, -12]$ and the query gradients are
+$[2, 8]$, so we expect training example $x = 2$ to be helpful ($+$), $x = 1$ to be neutral ($0$),
+and $x = 3$ to oppose the queries ($-$). Fit one EK-FAC inverse and reuse it across all scoring
+calls below:
 
 ```python
-import tempfile
-from pathlib import Path
 import numpy as np
 from deel.influenciae.common import EkfacIHVP, PreconditioningMode, QueryBatchingConfig
 from deel.influenciae.influence import FirstOrderInfluenceCalculator
 
-# Fit one fixed EK-FAC inverse and share it across train-side and query-side checks.
 ihvp = EkfacIHVP(model, train_dataset, damping=0.5)
 calculator = FirstOrderInfluenceCalculator(model, train_dataset, ihvp_calculator=ihvp)
+```
 
-# Reference train-side score matrix for the same fitted inverse.
-train_side_rows = []
-for _, scores_ds in calculator.estimate_influence_values_in_batches(query_dataset, train_dataset):
-    train_side_rows.append(np.concatenate([to_numpy(s) for _, s in scores_ds], axis=1))
-expected = np.concatenate(train_side_rows, axis=0)  # shape (2, 3)
+### 2. Rank the most and least influential training examples (`top_k` / `bottom_k`)
 
-# 1. Grouped streaming: 2 query batches stacked together, 3 training rows split into chunks [2, 1].
+Pass `preconditioning_mode="query"` and a `QueryBatchingConfig` to `top_k` or `bottom_k`. Here,
+`query_gradient_accumulation_steps=2` groups both query batches into a single scan of
+`train_dataset`, while `score_data_partitions=2` splits the 3-row training batch into chunks of
+2 and 1. Results are still yielded **one tuple per original query batch**, and requesting `k=5`
+on a 3-example training set returns all 3 real samples without padding:
+
+```python
 group_config = QueryBatchingConfig(
     query_gradient_accumulation_steps=2,
     score_data_partitions=2,
 )
-stream_rows = []
-chunk_sizes = []
-for query_batches, score_stream in calculator.stream_influence_values_query_batched(
-    query_dataset, train_dataset, config=group_config
+
+top_results = calculator.top_k(
+    query_dataset,
+    train_dataset,
+    k=5,
+    preconditioning_mode="query",
+    query_batching_config=group_config,
+)
+bottom_results = calculator.bottom_k(
+    query_dataset,
+    train_dataset,
+    k=5,
+    preconditioning_mode="query",
+    query_batching_config=group_config,
+)
+
+for batch_idx, ((_, top_scores, top_inputs), (_, bot_scores, bot_inputs)) in enumerate(
+    zip(top_results, bottom_results)
 ):
-    assert len(query_batches) == 2
-    # Consume score_stream completely before advancing to the next query group.
+    print(f"Query batch {batch_idx}:")
+    print("  top_k scores:", np.round(to_numpy(top_scores), 4))
+    print("  top_k inputs:", to_numpy(top_inputs)[0, :, 0])     # [2. 1. 3.]
+    print("  bottom_k inputs:", to_numpy(bot_inputs)[0, :, 0])  # [3. 1. 2.]
+```
+
+Pass `save_top_k_ds_path="saved_top_k"` to materialize and save the ranked results to disk for
+reloading without recomputation.
+
+### 3. Stream full score matrices over training chunks
+
+When you need every `(query, training_example)` score rather than only the top $k$, iterate over
+`stream_influence_values_query_batched`. Consume each `score_stream` completely before moving to
+the next query group:
+
+```python
+for group_idx, (query_batches, score_stream) in enumerate(
+    calculator.stream_influence_values_query_batched(
+        query_dataset, train_dataset, config=group_config
+    )
+):
+    print(f"Group {group_idx}: {len(query_batches)} query batches stacked")
     chunk_scores = []
-    for training_chunk, scores in score_stream:
-        chunk_sizes.append(int(to_numpy(training_chunk[0]).shape[0]))
-        chunk_scores.append(to_numpy(scores))
-    stream_rows.append(np.concatenate(chunk_scores, axis=1))
+    for chunk_idx, (training_chunk, scores) in enumerate(score_stream):
+        scores_np = to_numpy(scores)
+        print(f"  chunk {chunk_idx}: scores shape {scores_np.shape}")  # (2, 2) then (2, 1)
+        chunk_scores.append(scores_np)
 
-assert chunk_sizes == [2, 1]
-streamed = np.concatenate(stream_rows, axis=0)
-np.testing.assert_allclose(streamed, expected, rtol=1e-5, atol=1e-5)
+    group_matrix = np.concatenate(chunk_scores, axis=1)  # shape (2, 3)
+    print("  full group score matrix:\n", np.round(group_matrix, 4))
+    # [[ 0.2291  0.     -0.3437]
+    #  [ 0.9165  0.     -1.3747]]
+```
 
-# 2. Nested single-batch views (and saving score batches to disk).
-nested_config = QueryBatchingConfig(query_gradient_accumulation_steps=1, score_data_partitions=2)
-tmp_root = Path(tempfile.mkdtemp(prefix="influenciae_query_"))
+For the same fixed `ihvp`, `group_matrix` matches the score matrix produced by default train-side
+scoring (`estimate_influence_values_in_batches`) up to floating-point tolerance.
 
+### 4. Use the lazy nested view and optionally persist score batches
+
+The nested APIs (`estimate_influence_values_query_batched` and
+`estimate_influence_values_in_batches(..., preconditioning_mode="query")`) process one query batch
+per group (`query_gradient_accumulation_steps=1`). Passing `save_influence_value_path` writes each
+query batch's score dataset to disk and returns a reloaded view so repeated reads do not recompute:
+
+```python
+import tempfile
+from pathlib import Path
+
+nested_config = QueryBatchingConfig(
+    query_gradient_accumulation_steps=1,
+    score_data_partitions=2,
+)
+
+# Lazy nested view (recomputes if iterated again)
 nested_view = calculator.estimate_influence_values_query_batched(
     query_dataset, train_dataset, config=nested_config
 )
-nested_rows = [
-    np.concatenate([to_numpy(s) for _, s in scores_ds], axis=1)
-    for _, scores_ds in nested_view
-]
-np.testing.assert_allclose(np.concatenate(nested_rows, axis=0), expected, rtol=1e-5, atol=1e-5)
+for batch_idx, (_, scores_ds) in enumerate(nested_view):
+    row = np.concatenate([to_numpy(s) for _, s in scores_ds], axis=1)
+    print(f"Nested query batch {batch_idx} scores:", np.round(row, 4))
 
-saved_scores_dir = str(tmp_root / "saved_scores")
+# Persist per-query-batch score datasets for reuse
+saved_scores_dir = str(Path(tempfile.mkdtemp(prefix="influenciae_scores_")) / "scores")
 persisted_view = calculator.estimate_influence_values_in_batches(
     query_dataset,
     train_dataset,
@@ -272,42 +328,29 @@ persisted_view = calculator.estimate_influence_values_in_batches(
     preconditioning_mode=PreconditioningMode.QUERY,
     query_batching_config=nested_config,
 )
-persisted_rows = [
-    np.concatenate([to_numpy(s) for _, s in scores_ds], axis=1)
-    for _, scores_ds in persisted_view
-]
-np.testing.assert_allclose(np.concatenate(persisted_rows, axis=0), expected, rtol=1e-5, atol=1e-5)
+for batch_idx, (_, scores_ds) in enumerate(persisted_view):
+    row = np.concatenate([to_numpy(s) for _, s in scores_ds], axis=1)
+    print(f"Persisted query batch {batch_idx} scores:", np.round(row, 4))
+```
 
-# 3. top_k / bottom_k with k > n_train (returns all 3 real samples, no padding) and disk save.
-saved_topk_dir = str(tmp_root / "saved_top_k")
-top_results = list(calculator.top_k(
-    query_dataset,
-    train_dataset,
-    k=5,
-    save_top_k_ds_path=saved_topk_dir,
-    preconditioning_mode="query",
-    query_batching_config=group_config,
-))
-bottom_results = list(calculator.bottom_k(
-    query_dataset,
-    train_dataset,
-    k=5,
-    preconditioning_mode="query",
-    query_batching_config=group_config,
-))
-assert len(top_results) == 2  # yielded per original query batch even though grouped internally
-for (_, top_scores, top_inputs), (_, bot_scores, bot_inputs) in zip(top_results, bottom_results):
-    assert to_numpy(top_scores).shape == (1, 3)  # min(k=5, n_train=3)
-    np.testing.assert_array_equal(to_numpy(top_inputs)[0, :, 0], [2.0, 1.0, 3.0])
-    np.testing.assert_array_equal(to_numpy(bot_inputs)[0, :, 0], [3.0, 1.0, 2.0])
+### 5. Relative influence with RelatIF (`normalize=True`)
 
-# 4. RelatIF (normalize=True): training example (1, 1) has zero gradient, giving a zero column.
-relatif_calc = FirstOrderInfluenceCalculator(model, train_dataset, ihvp_calculator=ihvp, normalize=True)
-_, rel_stream = next(relatif_calc.stream_influence_values_query_batched(
-    query_dataset, train_dataset, config=group_config
-))
+Enabling `normalize=True` divides each training column by $\|P g_z\|_2$. Training example
+$(x = 1, y = 1)$ has zero gradient, so column `1` evaluates cleanly to `0.0` rather than `NaN`:
+
+```python
+relatif_calc = FirstOrderInfluenceCalculator(
+    model, train_dataset, ihvp_calculator=ihvp, normalize=True
+)
+_, rel_stream = next(
+    relatif_calc.stream_influence_values_query_batched(
+        query_dataset, train_dataset, config=group_config
+    )
+)
 rel_scores = np.concatenate([to_numpy(s) for _, s in rel_stream], axis=1)
-np.testing.assert_allclose(rel_scores[:, 1], [0.0, 0.0], atol=1e-6)
+print("RelatIF scores:\n", np.round(rel_scores, 4))
+# [[ 2.  0. -2.]
+#  [ 8.  0. -8.]]
 ```
 
 ## Performance notes
