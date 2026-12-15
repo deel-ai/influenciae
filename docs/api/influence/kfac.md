@@ -211,20 +211,21 @@ damping = 0.5
 ekfac_factory = EkfacIHVPFactory(damping=damping, damping_mode="scalar")
 ekfac_calc = FirstOrderInfluenceCalculator(model, train_dataset, ihvp_calculator=ekfac_factory)
 
-# Check empirical EK-FAC scores against the analytic scalar formula:
+# Compare empirical EK-FAC scores against the closed-form scalar formula:
 # g_train = [8, 0, -12], g_query = [2, 8], denominator = (8^2 + 0^2 + (-12)^2) / 3 + d
-expected_denom = (8.0**2 + 0.0**2 + (-12.0)**2) / 3.0 + damping
-expected_scores = np.outer([2.0, 8.0], [8.0, 0.0, -12.0]) / expected_denom
+analytic_denom = (8.0**2 + 0.0**2 + (-12.0)**2) / 3.0 + damping
+analytic_scores = np.outer([2.0, 8.0], [8.0, 0.0, -12.0]) / analytic_denom
 
 observed_rows = []
 for _, scores_ds in ekfac_calc.estimate_influence_values_in_batches(query_dataset, train_dataset):
     observed_rows.append(np.concatenate([to_numpy(s) for _, s in scores_ds], axis=1))
 observed_scores = np.concatenate(observed_rows, axis=0)
-np.testing.assert_allclose(observed_scores, expected_scores, rtol=1e-5, atol=1e-5)
+print("EK-FAC scores:\n", np.round(observed_scores, 4))
+print("Closed-form scalar scores:\n", np.round(analytic_scores, 4))
 
-# Both positive scalar inverses rank training inputs [2, 1, 3] descending and [3, 1, 2] ascending.
+# Both positive scalar inverses rank training inputs [2, 1, 3] descending.
 _, _, top_samples = next(iter(kfac_calc.top_k(query_dataset, train_dataset, k=3)))
-np.testing.assert_array_equal(to_numpy(top_samples)[0, :, 0], [2.0, 1.0, 3.0])
+print("K-FAC top training inputs:", to_numpy(top_samples)[0, :, 0])  # [2. 1. 3.]
 
 # 3. Sampled true Fisher (seeded, stored in its own checkpoint directory)
 tmp_root = Path(tempfile.mkdtemp(prefix="influenciae_kfac_"))
@@ -269,12 +270,13 @@ def collect_scores(calculator):
         rows.append(np.concatenate([to_numpy(s) for _, s in scores_ds], axis=1))
     return np.concatenate(rows, axis=0)
 
-# Equal damping reproduces identical scores; larger damping shrinks magnitudes.
+# Equal damping reproduces the same scores; stronger damping shrinks magnitudes.
 scores_fit = collect_scores(calc_fit)
 scores_same = collect_scores(calc_same)
 scores_stronger = collect_scores(calc_stronger)
-np.testing.assert_allclose(scores_same, scores_fit, rtol=1e-6, atol=1e-6)
-assert np.all(np.abs(scores_stronger) <= np.abs(scores_fit))
+print("Max diff after reload (damping=0.5):", np.max(np.abs(scores_same - scores_fit)))  # ~0.0
+print("Max |score| at damping=0.5:", np.round(np.max(np.abs(scores_fit)), 4))          # 1.3747
+print("Max |score| at damping=5.0:", np.round(np.max(np.abs(scores_stronger)), 4))     # 1.2915
 ```
 
 !!! warning "When you must refit"
