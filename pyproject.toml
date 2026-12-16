@@ -219,6 +219,16 @@ CUDA_VISIBLE_DEVICES = ""
 TF_CPP_MIN_LOG_LEVEL = "2"
 PYTHONDONTWRITEBYTECODE = "1"
 
+[tool.tox.env.py311-tensorflow-min]
+set_env = [
+    { replace = "ref", of = ["tool", "tox", "env_run_base", "set_env"] },
+    # TensorFlow 2.12.0 requires NumPy <1.24. NumPy 1.23.5 bundles OpenBLAS 0.3.20,
+    # which can give incorrect results on some CPUs in the Conv2D K-FAC reference solve.
+    # Use the Haswell kernel until the minimum TensorFlow pin allows NumPy >=1.24.
+    # https://github.com/numpy/numpy/issues/24903#issuecomment-1779586475
+    { OPENBLAS_CORETYPE = { value = "Haswell", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" } },
+]
+
 [tool.tox.env.lint]
 skip_install = true
 extras = []
